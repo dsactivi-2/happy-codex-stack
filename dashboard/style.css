@@ -11,3 +11,4 @@
 #catalog .row div{min-width:0}#catalog small,#machines small{display:block;margin-top:5px}
 #cloud textarea{min-height:64px}
 @media(max-width:500px){#tabs{gap:5px}#tabs button{padding:9px;font-size:14px}#boatConfig label{flex-basis:100%}}
+#accounts .box{max-width:760px}#accounts select{margin:6px 0;max-width:100%}#grant{margin:16px 0}#grant p{font-size:18px;font-weight:600}#qr small{display:block;margin-bottom:12px}

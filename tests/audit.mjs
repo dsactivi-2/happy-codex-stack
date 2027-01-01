@@ -1,5 +1,5 @@
 // Compare the same registry snapshot policy for the PR and its base. The stack
-// installs its two npm tools globally, without package.json in the repository.
+// installs its npm tools globally, without package.json in the repository.
 import {execFileSync,spawnSync} from 'node:child_process'
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -10,9 +10,8 @@ function dependencies(ref){
   for(const file of ['agent/Dockerfile','relay/Dockerfile']){
     const content=ref?execFileSync('git',['show',ref+':'+file],{encoding:'utf8'}):readFileSync(file,'utf8')
     const matches=[...content.matchAll(/^RUN npm install -g (\S+)@(\d+\.\d+\.\d+) &&/gm)]
-    if(matches.length!==1)throw Error('Check package extraction in '+file)
-    const [,name,version]=matches[0]
-    result[name]=version
+    if(!matches.length)throw Error('Check package extraction in '+file)
+    for(const [,name,version] of matches)result[name]=version
   }
   return result
 }

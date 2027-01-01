@@ -16,7 +16,9 @@ if [ ! -f /opt/installed ]; then
   rm /tmp/a.tgz /tmp/happy-agent-linux-*
   if [ "$ROLE" != runner ]; then
     npm install -g @openai/codex@0.180.0
+    npm install -g @anthropic-ai/claude-code@2.1.358
     codex --version
+    claude --version
     npm cache clean --force
   fi
   touch /opt/installed

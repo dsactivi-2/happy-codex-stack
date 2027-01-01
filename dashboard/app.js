@@ -22,6 +22,7 @@ async function api(action,more={}){
   return data
 }
 function logout(){
+  resetAccount()
   clearCloud()
   key=''
   $('#key').value=''
@@ -45,7 +46,7 @@ function draw(){
     const top=el('div','','row')
     top.append(el('strong',name),badge(!item.error))
     b.append(top,el('small',item.error?'Keine Verbindung':count+' Sitzungen · '+(item.status==='connected'?'Gekoppelt':'Nicht gekoppelt')),
-      el('small',item.error?'Daemon prüfen':(item.login?'Codex-Login vorhanden':'Login offen')+(mem?' · '+mem.used+' MiB':'')))
+      el('small',item.error?'Daemon prüfen':(item.login?'Codex aktiv':'Codex-Login offen')+(mem?' · '+mem.used+' MiB':'')))
     return b
   }))
   $('#time').textContent='Stand '+new Date().toLocaleTimeString('de-DE')
@@ -81,7 +82,7 @@ function draw(){
   $('#thread').textContent=current?.title||'Sitzung'
   $('#stop').hidden=!current||current.status==='idle'
   $('#send').hidden=!current||!d.modes.length
-  $('#notice').textContent=d.error?'Dienst nicht erreichbar.':!d.modes.length?'Kein passendes Modell aktiv. Auf dem Server anmelden und den Dienst neu starten.':node==='hub'?'Happy führt diese Aufgabe im gewählten Arbeitsbereich aus.':'Codex CLI verwendet die eigene Sandbox.'
+  $('#notice').textContent=d.error?'Dienst nicht erreichbar.':!d.modes.length?'Kein passendes Modell aktiv. Unter Konten anmelden.':node==='hub'?'Happy führt diese Aufgabe im gewählten Arbeitsbereich aus.':'Das gewählte Modell verarbeitet die Nachrichten dieses Projekts.'
   if(current)historyFor(selected).catch(report)
   else $('#timeline').replaceChildren(el('p','Wähle eine Sitzung oder lege eine neue an.'))
 }
@@ -131,7 +132,7 @@ submit('auth',async()=>{key=$('#key').value.trim();await refresh();$('#key').val
 $('#logout').onclick=logout
 $('#refresh').onclick=()=>refresh().catch(report)
 $('#close').onclick=()=>$('dialog').close()
-$('dialog').onclose=()=>$('#qr').replaceChildren()
+$('dialog').onclose=()=>{clearInterval(qrTimer);$('#qr').replaceChildren()}
 $('#add').onclick=()=>{
   $('#runner').replaceChildren(new Option('Lokal',''),...state[node].runners.filter(r=>r.status==='connected').map(r=>new Option('Runner · '+r.id,r.id)))
   modal('project','Projekt öffnen')
@@ -160,16 +161,44 @@ $('#stop').onclick=async()=>{
     try{await api('abort',{id:selected});await refresh()}catch(e){report(e)}
   }
 }
-$('#pair').onclick=async()=>{
-  const target=node
+let pairingNow=false,qrTimer
+async function newQR(){
+  if(pairingNow||!key)return
+  const target=node,version=generation,dialog=$('dialog')
+  pairingNow=true
+  clearInterval(qrTimer)
+  const box=$('#qr')
+  box.replaceChildren(el('p','Neuer QR-Code wird angefordert …'))
+  if(!dialog.open)modal('qr','Happy · '+names[node])
+  const retry=button('Neuen QR-Code anfordern',newQR,'primary')
+  const active=()=>node===target&&key&&generation===version&&dialog.open&&!box.hidden
   try{
     const data=await api('pair')
-    if(node!==target||!key)return
-    modal('qr','Happy · '+names[node])
-    $('#qr').append(el('p',data.qr?'In der Happy-App diesen Server auswählen und den QR-Code scannen. Nach Ablauf erneut öffnen.':'Status · '+data.status))
-    if(data.qr){const img=new Image();img.alt='Happy Kopplung';img.src='data:image/png;base64,'+data.qr;$('#qr').append(img)}
-  }catch(e){report(e)}
+    if(!active())return
+    if(!data.qr){
+      box.replaceChildren(el('p','Dieses Gerät ist bereits eingerichtet. Status · '+data.status))
+      return
+    }
+    const img=new Image(),timer=el('small')
+    img.alt='Happy Kopplung'
+    img.src='data:image/png;base64,'+data.qr
+    const end=Date.now()+data.remaining
+    box.replaceChildren(el('p','In der Happy-App zuerst '+location.origin+' als Server wählen. Dann diesen Code in der App scannen.'),img,timer,retry)
+    const update=()=>{
+      const seconds=Math.floor((end-Date.now())/1000)
+      if(!active()||seconds<=0||state[target]?.status==='connected'){
+        clearInterval(qrTimer)
+        const linked=state[target]?.status==='connected'
+        box.replaceChildren(el('p',linked?'Handy gekoppelt.':'Code abgelaufen.'),...(linked?[]:[retry]))
+      }else timer.textContent='Noch '+seconds+' Sekunden gültig'
+    }
+    qrTimer=setInterval(update,500)
+    update()
+  }catch{
+    if(active())box.replaceChildren(el('p','Kein neuer Code verfügbar. Serververbindung prüfen und erneut versuchen.'),retry)
+  }finally{pairingNow=false}
 }
+$('#pair').onclick=newQR
 setInterval(()=>{if(!document.hidden&&key)refresh().catch(report)},10000)
 
 let page='local',generation=0,cloudSettings
@@ -194,8 +223,10 @@ function tabs(){
 }
 for(const b of document.querySelectorAll('#tabs button'))b.onclick=()=>{
   generation++
+  resetAccount()
   page=b.dataset.page
   tabs()
+  if(page==='accounts'){targetSelect.value=node;chooseProviders()}
   if(page==='cloud')loadCloud(true).catch(report)
   if(page==='plugins')loadPlugins().catch(report)
   if(page==='local')refresh().catch(report)
@@ -350,3 +381,87 @@ setInterval(()=>{
   if(cloudSettings.queue?.length||cloudSettings.boxes.some(vm=>vm.job==='Wartet auf VM'||['provisioning','cloning','archiving','init','provisioned'].includes(vm.state)))
     loadCloud().catch(()=>{})
 },15000)
+
+const targetSelect=$('#loginTarget'),vendorSelect=$('#vendor'),input=$('#credentialInput')
+const providers={codex:'ChatGPT / Codex',claude:'Claude',openrouter:'OpenRouter',mistral:'Mistral'}
+for(const [id,name] of Object.entries(names))targetSelect.add(new Option(name,id))
+let loginPoll,loginEpoch=0,loginCode=false
+function resetAccount(){
+  clearTimeout(loginPoll)
+  loginEpoch++
+  loginCode=false
+  input.value=$('#modelId').value=''
+  $('#grant').replaceChildren()
+  $('#accountStatus').textContent=''
+  for(const id of ['beginLogin','credential','cancelLogin','gatewayNote','forgetProvider'])$('#'+id).hidden=true
+}
+function chooseProviders(){
+  vendorSelect.replaceChildren(...Object.entries(providers)
+    .filter(([id])=>targetSelect.value==='hub'||['codex','claude'].includes(id))
+    .map(([id,label])=>new Option(label,id)))
+  account('status')
+}
+async function account(op){
+  const provider=vendorSelect.value,target=targetSelect.value
+  const gateway=['openrouter','mistral'].includes(provider)
+  const mutation=['save','remove'].includes(op)||(gateway&&op==='code')
+  const status=$('#accountStatus')
+  if(mutation&&!confirm('Die Zentrale wird neu gestartet. Änderungen jetzt anwenden?'))return
+  const version=++loginEpoch
+  clearTimeout(loginPoll)
+  if(op==='status'||op==='start'||op==='cancel')resetFields()
+  function resetFields(){
+    input.value=''
+    loginCode=false
+    $('#grant').replaceChildren()
+    $('#credential').hidden=$('#cancelLogin').hidden=$('#forgetProvider').hidden=true
+  }
+  const body={node:target,provider,op:op==='poll'?'status':op,model:$('#modelId').value.trim(),confirm:mutation}
+  if(op==='code')body.code=input.value.trim()
+  if(op==='save')body.secret=input.value.trim()
+  input.value=''
+  status.textContent='Verbindung wird geprüft …'
+  $('#beginLogin').hidden=true
+  $('#gatewayNote').hidden=!gateway
+  try{
+    const d=await api('account',body)
+    if(version!==loginEpoch||!key)return
+    if(d.restart){
+      resetFields()
+      status.textContent='Gespeichert. Die Zentrale startet neu. In Kürze den Status prüfen.'
+      return
+    }
+    const waiting=['running','waiting'].includes(d.status)
+    const linked=d.linked||d.status==='succeeded'||state[target]?.modes?.some(m=>m.providerId===provider)
+    const labels={running:'Anmeldung startet …',waiting:'Freigabe ausstehend',failed:'Anmeldung fehlgeschlagen',cancelled:'Anmeldung abgebrochen'}
+    status.textContent=d.installed===false?'Anmeldeprogramm fehlt. Stack aktualisieren.':labels[d.status]||(linked?'Verbunden':'Anmeldung offen')
+    $('#beginLogin').hidden=waiting||provider==='mistral'||d.installed===false
+    $('#cancelLogin').hidden=!waiting
+    $('#forgetProvider').hidden=!gateway||!d.linked
+    if(d.url){
+      const a=el('a',providers[provider]+' öffnen ↗')
+      Object.assign(a,{href:d.url,target:'_blank',rel:'noopener noreferrer'})
+      $('#grant').replaceChildren(a)
+      if(d.userCode)$('#grant').append(el('p','Gerätecode · '+d.userCode))
+      if(d.acceptsCode)status.textContent='Anmeldung öffnen und den Freigabecode hier einfügen.'
+    }else $('#grant').replaceChildren()
+    loginCode=!!d.acceptsCode
+    $('#credential').hidden=!gateway&&!loginCode
+    $('#modelField').hidden=!gateway
+    if(gateway&&op==='status')$('#modelId').value=d.model||(provider==='mistral'?'mistral-large-latest':'')
+    $('#fieldTitle').textContent=loginCode?'Freigabecode':d.linked?'API-Schlüssel (leer lassen zum Beibehalten)':'API-Schlüssel'
+    if(waiting&&!loginCode)loginPoll=setTimeout(()=>account('poll'),3000)
+    if(d.status==='succeeded')status.textContent='Anmeldung erfolgreich. Modelle unter Agenten aktualisieren.'
+  }catch(e){
+    if(version===loginEpoch){
+      status.textContent=({invalid_model:'Modell-ID beim Anbieter prüfen.',provider_rejected:'Zugang oder Freigabecode abgelehnt.',invalid_key:'Schlüssel oder Code prüfen.',login_expired:'Anmeldung abgelaufen. Bitte erneut starten.'})[e.message]||e.message
+      $('#beginLogin').hidden=provider==='mistral'
+    }
+  }
+}
+targetSelect.onchange=chooseProviders
+vendorSelect.onchange=$('#loginCheck').onclick=()=>account('status')
+$('#beginLogin').onclick=()=>account('start')
+$('#cancelLogin').onclick=()=>account('cancel')
+$('#forgetProvider').onclick=()=>account('remove')
+submit('credential',()=>account(loginCode?'code':'save'))

@@ -1,4 +1,5 @@
 // Only a per-node Unix socket is shared with the management service.
+import {plugins} from './plugins.mjs'
 import http from 'node:http'
 import net from 'node:net'
 import fs from 'node:fs'
@@ -53,10 +54,10 @@ if(role==='runner'){
   if(!process.env.BRIDGE_ONLY) command(['run'])
   startBridge()
 }
-function call(path,body){
+function call(path,body,method=body===undefined?'GET':'POST'){
   const data=body==null?undefined:JSON.stringify(body)
   return new Promise((resolve,reject)=>{
-    const req=http.request({socketPath,path:'/v0/'+path,method:body===undefined?'GET':'POST',
+    const req=http.request({socketPath,path:'/v0/'+path,method,
       headers:{authorization:'Bearer '+read(dir+'token'),...(data?{'content-type':'application/json'}:{})}},res=>{
       let raw=''
       res.setEncoding('utf8')
@@ -97,6 +98,7 @@ async function catalog(){
 }
 function valid(x){if(!x)throw Error('Ungültige Eingabe')}
 async function action(b){
+  if(b.action==='plugins')return plugins(call,b)
   if(b.action==='state'){
     const [{integration},{workspaces},{runners},modes]=await Promise.all([call('integrations/happy'),call('workspaces'),call('runners'),catalog()])
     return {status:integration.status,memory:metrics(),login:fs.existsSync(home+'/.codex/auth.json'),modes,

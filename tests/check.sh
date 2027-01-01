@@ -6,6 +6,8 @@ before=$(sha256sum install.sh happy-*.yaml)
 python3 scripts/render.py
 [[ $before == "$(sha256sum install.sh happy-*.yaml)" ]]
 for f in install.sh publish.sh; do bash -n "$f"; done
+node --check desktop.mjs
+node --test tests/variant-d.mjs
 for f in agent/*.mjs dashboard/*.mjs dashboard/*.js; do node --check "$f"; done
 for f in happy-*.yaml garm-portainer.yaml; do docker compose -f "$f" config -q; done
 ! grep -q docker.sock happy-*.yaml || exit 1

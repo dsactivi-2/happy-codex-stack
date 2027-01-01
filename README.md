@@ -1,6 +1,6 @@
 # Happy Codex Stack
 
-Variante C verbindet drei unabhängige Codex-Container mit einer Happy-Zentrale und zwei zusätzlichen Compute-Runnern auf einem Docker-Host. Alle sechs Dienste haben eigene Home- und Arbeitsvolumes. Caddy stellt Happy Web und die zentrale Verwaltung mit automatischem HTTPS unter einer Domain bereit.
+Variante D verbindet drei unabhängige Codex-Container mit einer Happy-Zentrale und zwei zusätzlichen Compute-Runnern auf einem Docker-Host. Alle sechs Dienste haben eigene Home- und Arbeitsvolumes. Caddy stellt Happy Web und die zentrale Verwaltung mit automatischem HTTPS unter einer Domain bereit.
 
 ## 1. Installation
 
@@ -48,7 +48,37 @@ Für einen neuen QR-Code im Leitstand **Handy koppeln** wählen oder `sudo /opt/
 2. **+ Projekt** wählen. Leer lassen öffnet /workspace. Für einen GitHub-Klon owner/repository eingeben. Private Repositories erfordern einen passenden Git-Zugang auf dem Zielsystem. Unter **Zentrale** den Ausführungsort lokal, Build oder Test auswählen.
 3. Nach der Initialisierung **+ Sitzung** wählen, Titel vergeben, Modell auswählen und einen Auftrag senden. Der Leitstand zeigt die letzten Textnachrichten und erlaubt das Stoppen von Läufen. Die Ansicht aktualisiert sich alle zehn Sekunden.
 
-Alle Nutzer mit dem Admin-Schlüssel können Aufträge senden und Nachrichten lesen. Der Leitstand arbeitet im Berechtigungsmodus auto. Nur vertrauenswürdige Projekte ausführen. Die Agenten verarbeiten Klartext. Die Container teilen den Host-Kernel. Die zwei festen Runner bieten keine automatische Skalierung, VM-Isolation oder getrennten Benutzerrollen. Dashboard und Agenten haben keinen Docker-Socket. Der Happy-Server ist öffentlich erreichbar und hat eine eigene Authentifizierung.
+Alle Nutzer mit dem Admin-Schlüssel können Aufträge senden und Nachrichten lesen. Der Leitstand arbeitet im Berechtigungsmodus auto. Nur vertrauenswürdige Projekte ausführen. Die Agenten verarbeiten Klartext. Die Container teilen den Host-Kernel. Die zwei festen lokalen Runner bieten keine automatische Skalierung, VM-Isolation oder getrennten Benutzerrollen. Dashboard und Agenten haben keinen Docker-Socket. Der Happy-Server ist öffentlich erreichbar und hat eine eigene Authentifizierung.
+
+## Variante D – Boat und Happy Desktop
+
+Die Installation fragt weiterhin nur nach der Domain. Für ein Update von Variante C denselben Installer mit dem bisherigen Projektnamen und den vorhandenen Volumes erneut ausführen. Während des Updates werden Container neu erstellt. Laufende Aufgaben vorher abschließen und Sicherung anlegen. Boat bleibt bis zur Einrichtung deaktiviert.
+
+### Boat Cloud
+
+1. Unter **/control/ → Boat Cloud → Zugang und Limits** einen eigenen, möglichst eingeschränkten [Boat-API-Schlüssel](https://boat.dev/dashboard) hinterlegen. Der Test liest nur die Liste. Eine Verbindung aus Happy Desktop wird nicht automatisch übernommen.
+2. Für Codex bei Boat eine [Umgebung mit passenden Zugangsdaten](https://docs.boat.dev/integrated-agents/keys) und gewünschten Projektquellen bereitstellen und den Umgebungsnamen eintragen. Ein leeres Feld startet neue VMs ohne Kontozugänge. Login-Dateien, Repositories und Sitzungen der lokalen Agenten bleiben lokal.
+3. **VM starten** erstellt nach Bestätigung eine private VM. Ein optionaler Startauftrag wird nach Betriebsbereitschaft einmal an Boats integrierten Codex übergeben. Bei unklarem Versand den Verlauf prüfen. Das Dashboard wartet bis zu vier Minuten auf Betriebsbereitschaft.
+4. **Auftrag einreihen** erlaubt für genau diesen Auftrag einen späteren kostenpflichtigen Start. Der Server prüft alle zehn Sekunden, ob ein Platz frei ist, und erstellt je Auftrag eine eigene VM. Maximal zehn wartende Aufträge, jeweils bis zu einer Stunde. Die Warteschlange läuft nach Abmeldung und Neustart weiter. Vor dem Start lässt sich der Auftrag zurückziehen. Bei Netzwerkfehlern wird dieselbe Vorgangs-ID wiederverwendet. Bei unklaren Antworten zusätzlich im Boat-Konto prüfen.
+5. Auf der VM lassen sich Codex-Aufträge senden, die letzten Ereignisse lesen, alle laufenden Agentenaufträge unterbrechen und private Desktop-Links öffnen. Desktop-Links sind vertraulich. **Stoppen** verlangt Speichererhalt. Verfügbare Snapshots lassen sich über Fortsetzen oder Klonen nutzen. Ein Klon kann Daten und Zugänge seiner Quelle übernehmen. Aufbewahrung und Wiederherstellung hängen vom Boat-Konto ab.
+
+Die Standardwerte sind zwei aktive VMs, 30 Minuten Auto-Stopp und 10 USD monatliche Startgrenze. Die Grenze bezieht sich auf die gemeldeten Listenpreise der noch sichtbaren VMs mit der Kennung dieser Installation im UTC-Kalendermonat. Fehlende Kosten oder mehr als 200 Treffer sperren neue Starts und Aufträge. **Kein hartes Ausgabenlimit.** Laufende VMs, gelöschte VMs, sonstige Ressourcen und Modellgebühren können die Grenze überschreiten. Laufende Prompts können den Auto-Stopp verschieben. Desktop- oder Shell-Arbeit allein verlängert die Frist möglicherweise nicht. Vor dem Trennen oder Wechseln des Schlüssels alle VMs im Boat-Dashboard prüfen.
+
+Der Schlüssel und wartende Aufträge liegen im Dashboard-Volume admin in boat.json mit Modus 0600 im Klartext. Host und Sicherungen schützen. Der Browser erhält den gespeicherten Schlüssel nicht zurück. Der Admin-Schlüssel berechtigt auch zum Start kostenpflichtiger VMs. Das Dashboard verwendet die [Boat-API](https://docs.boat.dev/api/v1) unabhängig vom Desktop-Plugin. Die Boat-VMs sind keine lokalen Happy-Runner. Sie übernehmen weder automatisch lokale Arbeit noch erscheinen ihre Gespräche in der Happy-App. GitHub Actions bleibt separat.
+
+### Plugins und Desktop
+
+**Plugins** fragt den ausgewählten Happy-Agent-Dienst ab. Unterstützt werden Katalog, installierte Versionen, Installation und Entfernung nach Bestätigung. Anmeldungen beim jeweiligen Plugin bleiben in Happy Desktop. Der getestete eigenständige Happy Agent 2026.12.6 liefert für /v0/plugins den Fehler not_found. Dann zeigt die Oberfläche die fehlende Unterstützung und verfügbare Skills an. Für den Katalog ist ein kompatibler Dienst erforderlich. Ein ausschließlich in Happy Cloud eingerichtetes Team-Plugin ist über den lokalen Socket eventuell nicht sichtbar.
+
+Optional lässt sich der lokale Happy-Agent-Dienst eines Linux- oder macOS-Rechners im Tab **Plugins → Happy Desktop · SSH** abfragen. Auf dem Desktop bei geöffneter Happy-App im geklonten Repository mit Node.js 22+ und OpenSSH ausführen. Der SSH-Benutzer benötigt Docker-Zugriff auf dem Server. Der Standardweg verwendet den Compose-Containernamen happy-codex-dashboard-1.
+
+```bash
+node desktop.mjs benutzer@server
+```
+
+Alternativ nutzt `--sudo` den installierten Helfer, sofern der Benutzer diesen bereits mit sudo -n ausführen darf. Nur auf einem vertrauenswürdigen Server optional `--manage` ergänzen, um den Dashboard-Administratoren während der Verbindung auch Installation und Entfernung auf diesem PC zu erlauben. Eine Verbindung gleichzeitig. Strg+C beendet die Sitzung. Der Helfer verwendet ~/.happy/agent/server.sock und schickt ausschließlich ausgewählte Plugin-Metadaten und Antworten über SSH. Der Daemon-Token bleibt auf dem Desktop. Kein zusätzlicher öffentlicher Port.
+
+Technische Referenzen sind der [Desktop-Katalog](https://github.com/slopus/happy-desktop/blob/main/packages/happy-desktop-state/src/happyAgent/happyAgentDaemonPluginsStore.ts) und die [Happy-Agent-Client-API](https://github.com/slopus/happy-agent/blob/main/packages/happy-agent-client/sources/HappyAgentClient.ts).
 
 ## 4. Portainer
 
@@ -78,7 +108,7 @@ Vor Updates die Dienste stoppen und die Konfiguration sowie die Projektvolumes v
 Für eigene Builds im Repository die folgenden Befehle ausführen und danach happy-prebuilt.yaml auf demselben Docker-Host mit HAPPY_DOMAIN verwenden. Die Standardlimits je Agent und Runner sind 2 CPUs und 4 GiB, einstellbar über AGENT_CPUS und AGENT_RAM.
 
 ```bash
-docker build -t local/happy-agent:hybrid agent
+docker build -t local/happy-agent:variant-d agent
 docker build -t local/happy-relay:1.1.11 relay
 ```
 

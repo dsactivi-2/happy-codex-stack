@@ -10,16 +10,16 @@ def writefile(path,name):
     return f"cat >{path} <<'HAPPY_FILE'\n"+read(name).rstrip()+"\nHAPPY_FILE\n"
 def render(prebuilt):
     script=read('scripts/service.sh')
-    script+=writefile('/opt/bridge.mjs','agent/bridge.mjs')+writefile('/usr/local/bin/manage','agent/manage.mjs')+writefile('/opt/start.sh','agent/start.sh')
+    script+=writefile('/opt/plugins.mjs','agent/plugins.mjs')+writefile('/opt/bridge.mjs','agent/bridge.mjs')+writefile('/usr/local/bin/manage','agent/manage.mjs')+writefile('/opt/start.sh','agent/start.sh')
     script+='''chmod 755 /usr/local/bin/manage
-chmod 644 /opt/start.sh /opt/bridge.mjs
+chmod 644 /opt/plugins.mjs /opt/start.sh /opt/bridge.mjs
 chown --no-dereference node:node /home/node /workspace
 if [ "$ROLE" != runner ]; then chown node:node /bridge; fi
 if [ "$ROLE" = hub ]; then chown node:node /join-build /join-test; fi
 exec setpriv --reuid=node --regid=node --clear-groups sh /opt/start.sh
 '''
     if prebuilt:
-        agent='''  image: local/happy-agent:hybrid
+        agent='''  image: local/happy-agent:variant-d
   pull_policy: never
   cap_drop: [ALL]
   command: ["sh","/opt/start.sh"]
@@ -98,7 +98,7 @@ services:
     entrypoint: ["/bin/sh","-ec"]
     command:
       - |
-'''+block('cd /tmp\n'+''.join(writefile(f,'dashboard/'+f) for f in ['server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
+'''+block('cd /tmp\n'+''.join(writefile(f,'dashboard/'+f) for f in ['desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
     relay=read('scripts/relay.yaml')
     if prebuilt:
         relay='''  happy:

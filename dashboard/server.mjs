@@ -1,3 +1,6 @@
+import {boatService,BoatError} from './boat.mjs'
+const boat=boatService(process.env.STATE_DIR||'/state')
+setInterval(()=>boat.tick().catch(()=>{}),10000).unref()
 import http from 'node:http'
 import fs from 'node:fs'
 import {randomBytes,timingSafeEqual} from 'node:crypto'
@@ -11,7 +14,7 @@ if(!/^[\w-]{40}$/.test(key))throw Error('Admin-Schlüssel ungültig')
 const assets=new Map(['index.html','app.js','style.css'].map(f=>[f,fs.readFileSync(fileURLToPath(new URL(f,import.meta.url)))]))
 function bridge(node,body){
   return new Promise((resolve,reject)=>{
-    const req=http.request({socketPath:root+'/'+node+'/api.sock',path:'/',method:'POST',agent:false},res=>{
+    const req=http.request({socketPath:node==='desktop'?'/tmp/desktop.sock':root+'/'+node+'/api.sock',path:'/',method:'POST',agent:false},res=>{
       let s=''
       res.setEncoding('utf8')
       res.on('error',reject)
@@ -21,7 +24,7 @@ function bridge(node,body){
     req.setTimeout(18000,()=>req.destroy(Error('Timeout'))).on('error',reject).end(JSON.stringify(body))
   })
 }
-const allowed=new Set(['pair','messages','new','send','abort','project'])
+const allowed=new Set(['plugins','pair','messages','new','send','abort','project'])
 http.createServer(async(req,res)=>{
   const json=(status,value)=>res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(value))
   res.setHeader('Cache-Control','no-store')
@@ -42,9 +45,17 @@ http.createServer(async(req,res)=>{
     let s=''
     for await(const chunk of req.setEncoding('utf8')){s+=chunk;if(s.length>65536)return json(413,{})}
     const b=JSON.parse(s)
+    if(b.action==='boat'){
+      try{return json(200,await boat(b))}
+      catch(e){return json(400,{error:e instanceof BoatError?e.message:'Boat nicht erreichbar. Vor erneutem Start Status prüfen.'})}
+    }
     if(b.action==='state'){
       const info=await Promise.all(nodes.map(async n=>[n,await bridge(n,b).catch(()=>({error:'Offline'}))]))
       return json(200,Object.fromEntries(info))
+    }
+    if(b.action==='plugins'&&b.node==='desktop'){
+      const result=await bridge('desktop',b).catch(()=>({error:'Desktop getrennt. Auf dem PC node desktop.mjs benutzer@server starten.'}))
+      return json(result.error?400:200,result)
     }
     if(!allowed.has(b.action)||!nodes.includes(b.node))return json(400,{error:'Ungültige Aktion'})
     const data=await bridge(b.node,b)

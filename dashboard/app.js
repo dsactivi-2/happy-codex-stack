@@ -15,13 +15,14 @@ function report(e){
   errorTimer=setTimeout(()=>{box.hidden=true},6500)
 }
 async function api(action,more={}){
-  const response=await fetch('api',{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json'},body:JSON.stringify({node,action,...more}),signal:AbortSignal.timeout(22000)})
+  const response=await fetch('api',{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json'},body:JSON.stringify({node,action,...more}),signal:AbortSignal.timeout(40000)})
   if(response.status===401){logout();throw Error('Zugangsschlüssel prüfen')}
   const data=await response.json()
   if(!response.ok)throw Error(data.error||'Die Anfrage ist fehlgeschlagen.')
   return data
 }
 function logout(){
+  clearCloud()
   key=''
   $('#key').value=''
   $('#auth').hidden=false
@@ -100,7 +101,7 @@ async function historyFor(id){
   if(nearEnd)pane.scrollTop=pane.scrollHeight
 }
 async function refresh(){
-  if(!key||reading)return
+  if(!key||reading||page!=="local")return
   reading=true
   try{
     const result=await api('state')
@@ -170,3 +171,182 @@ $('#pair').onclick=async()=>{
   }catch(e){report(e)}
 }
 setInterval(()=>{if(!document.hidden&&key)refresh().catch(report)},10000)
+
+let page='local',generation=0,cloudSettings
+function clearCloud(){
+  generation++
+  page='local'
+  cloudSettings=null
+  $('#boatConfig').reset()
+  $('#initial').value=''
+  $('#jobs').replaceChildren()
+  $('#machines').replaceChildren()
+  $('#catalog').replaceChildren()
+  $('#cost').textContent=''
+  $('#provision').hidden=true
+  tabs()
+}
+function tabs(){
+  for(const b of document.querySelectorAll('#tabs button')){
+    b.classList.toggle('active',b.dataset.page===page)
+    $('#'+b.dataset.page).hidden=b.dataset.page!==page
+  }
+}
+for(const b of document.querySelectorAll('#tabs button'))b.onclick=()=>{
+  generation++
+  page=b.dataset.page
+  tabs()
+  if(page==='cloud')loadCloud(true).catch(report)
+  if(page==='plugins')loadPlugins().catch(report)
+  if(page==='local')refresh().catch(report)
+}
+const boat=(op,params={})=>api('boat',{op,...params})
+function operation(label,fn){
+  const b=button(label,async()=>{
+    b.disabled=true
+    try{await fn()}catch(e){report(e)}finally{b.disabled=false}
+  })
+  return b
+}
+function paid(label){
+  return confirm(label+'? Es können Kosten bei Boat und für Codex entstehen.')
+}
+async function loadCloud(fill=false){
+  const version=generation
+  const d=await boat('list')
+  if(!key||version!==generation)return
+  cloudSettings=d
+  $('#cost').textContent=d.connected?
+    d.boxes.filter(x=>x.state!=='archived').length+' / '+d.max+' aktiv · '+d.total.toFixed(3)+' USD im Monat'+(d.partial?' · Liste unvollständig':''):
+    'Boat verbinden'
+  $('#provision').hidden=$('#disconnect').hidden=!d.connected
+  if(fill){
+    const form=$('#boatConfig')
+    for(const k of ['environment','max','minutes','budget'])form.elements[k].value=d[k]
+    form.elements.secret.value=''
+    $('#settings').open=!d.connected
+  }
+  $('#jobs').replaceChildren(el('p',d.notice||''),...(d.queue||[]).map(job=>{
+    const row=el('div','','row')
+    row.append(el('small',job.nonce.slice(0,8)+' · '+job.size+' · wartet bis '+new Date(job.until).toLocaleTimeString()),
+      operation('Zurückziehen',async()=>{await boat('cancel',{nonce:job.nonce});await loadCloud()}))
+    return row
+  }))
+  const list=$('#machines')
+  const drafts=new Map([...list.querySelectorAll('textarea')].map(t=>[t.dataset.vm,t.value]))
+  list.replaceChildren(...d.boxes.map(vm=>{
+    const box=el('article','','box'),top=el('div','','row'),buttons=el('div','','actions')
+    top.append(el('strong',vm.name||vm.id),el('em',vm.state))
+    box.append(top,el('small',[vm.id,vm.type,vm.job,vm.usd!=null?vm.usd.toFixed(3)+' USD':'Kosten offen',
+      vm.until?'Auto-Stopp '+new Date(vm.until).toLocaleString('de-DE'):'',vm.snapshot?'Snapshot vorhanden':''].filter(Boolean).join(' · ')))
+    const run=async(op,args={})=>{await boat(op,{id:vm.id,...args});await loadCloud()}
+    if(vm.state==='archived')buttons.append(operation('Fortsetzen',async()=>{
+      if(paid('VM fortsetzen'))await run('resume',{confirm:true})
+    }))
+    if(vm.snapshot)buttons.append(operation('Klonen',async()=>{
+      if(paid('VM mit ihren Daten und ihrer Umgebung klonen'))await run('fork',{confirm:true,size:$('#size').value,nonce:crypto.randomUUID()})
+    }))
+    if(['ready','idle','running'].includes(vm.state)&&vm.job!=='Wartet auf VM'){
+      const t=el('textarea')
+      t.placeholder='Auftrag für Codex auf dieser VM'
+      t.maxLength=12000
+      t.dataset.vm=vm.id
+      t.value=drafts.get(vm.id)||''
+      box.append(t)
+      buttons.append(operation('Codex starten',async()=>{
+        if(!t.value.trim()||!paid('Auftrag an Boat senden'))return
+        await boat('prompt',{id:vm.id,text:t.value,confirm:true})
+        t.value=''
+        await loadCloud()
+      }),operation('Desktop',async()=>{
+        const {url}=await boat('desktop',{id:vm.id})
+        if(!key||generation!==version)return
+        const link=el('a','Privaten Desktop öffnen ↗')
+        Object.assign(link,{href:url,target:'_blank',rel:'noreferrer noopener'})
+        buttons.append(link)
+        setTimeout(()=>link.remove(),60000)
+      }),operation('Unterbrechen',async()=>{
+        if(confirm('Alle Agentenaufträge dieser VM unterbrechen?'))await run('interrupt')
+      }),operation('Stoppen',async()=>{
+        if(confirm('VM mit Snapshot stoppen?'))await run('stop')
+      }))
+    }
+    const log=el('pre')
+    log.hidden=true
+    buttons.append(operation('Verlauf',async()=>{
+      const data=await boat('events',{id:vm.id})
+      log.textContent=data.items.map(e=>e.type+'  '+e.text).join('\n')||'Keine Ereignisse'
+      log.hidden=false
+    }))
+    box.append(buttons,log)
+    return box
+  }))
+  if(d.connected&&!d.boxes.length)list.append(el('p','Noch keine VMs dieser Installation.'))
+}
+submit('boatConfig',async()=>{
+  const f=$('#boatConfig').elements
+  try{await boat('settings',{key:f.secret.value.trim(),environment:f.environment.value.trim(),max:+f.max.value,minutes:+f.minutes.value,budget:+f.budget.value})}
+  finally{f.secret.value=''}
+  await loadCloud(true)
+})
+$('#reloadCloud').onclick=()=>loadCloud().catch(report)
+$('#disconnect').onclick=async()=>{
+  if(!confirm('Zugang entfernen und wartende Aufträge verwerfen? Laufende VMs bleiben kostenpflichtig und müssen bei Boat gestoppt werden.'))return
+  try{await boat('disconnect');await loadCloud(true)}catch(e){report(e)}
+}
+$('#queue').onclick=$('#launch').onclick=async e=>{
+  const text=$('#initial').value.trim(),b=e.currentTarget
+  const queue=b.id==='queue'
+  if(queue&&!text)return report(Error('Bitte einen Auftrag eingeben.'))
+  if(!paid((queue?'Bei freier Kapazität automatisch eine ':'')+'VM mit '+(cloudSettings.environment||'keiner Umgebung')+(text?' und Codex-Auftrag':'')+' starten'))return
+  b.disabled=true
+  try{
+    await boat(queue?'queue':'create',{size:$('#size').value,nonce:crypto.randomUUID(),confirm:true,text})
+    $('#initial').value=''
+    await loadCloud()
+  }catch(err){report(err)}finally{b.disabled=false}
+}
+for(const [value,label] of Object.entries({...names,desktop:"Happy Desktop · SSH"}))$('#machine').add(new Option(label,value))
+async function loadPlugins(){
+  const target=$('#machine').value,version=++generation,box=$('#catalog')
+  const invoke=(op,args={})=>api('plugins',{node:target,op,...args})
+  box.replaceChildren(el('p','Katalog wird geladen …'))
+  let d
+  try{d=await invoke('list')}catch(e){
+    if(key&&version===generation)box.textContent=e.message
+    return
+  }
+  if(!key||version!==generation)return
+  box.replaceChildren()
+  if(!d.supported){
+    box.append(el('strong','Dieser Happy Agent bietet keine Plugin-API an.'),
+      el('p','Plugins sind an den jeweiligen Computer gebunden. Boat lässt sich direkt im Tab Boat Cloud einrichten.'),
+      el('small','Skills · '+(d.skills.join(', ')||'Keine')))
+    return
+  }
+  box.append(el('small',d.sources.map(s=>s.source+' · '+s.status).join(' / ')))
+  for(const [heading,items,remove] of [['Installiert',d.installed,true],['Katalog',d.catalog,false]]){
+    box.append(el('h2',heading+' · '+items.length))
+    for(const p of items){
+      const row=el('div','','row'),info=el('div'),label=remove?'Entfernen':'Installieren'
+      info.append(el('strong',p.name),el('small',[p.source,p.version,p.status].filter(Boolean).join(' · ')),el('p',p.description))
+      const act=operation(label,async()=>{
+        if(!confirm(label+' · '+p.name+' auf '+(names[target]||'Happy Desktop')+'? '+(remove?'Zugehörige Skills werden entfernt.':'Nur vertrauenswürdige Plugins installieren.')))return
+        const result=await invoke(remove?'remove':'install',{id:p.id,pluginId:p.pluginId,source:p.source,version:p.version})
+        if(!result.ok)throw Error('Plugin-API nicht verfügbar')
+        await loadPlugins()
+      })
+      act.disabled=d.manage===false||!remove&&!p.installable
+      row.append(info,act)
+      box.append(row)
+    }
+  }
+}
+$('#reloadPlugins').onclick=$('#machine').onchange=()=>loadPlugins().catch(e=>{$('#catalog').textContent=e.message})
+
+setInterval(()=>{
+  if(!key||page!=='cloud'||document.hidden||!cloudSettings?.connected||$('#settings').open)return
+  if($('#machines').contains(document.activeElement)||$('#machines a, #machines pre:not([hidden])'))return
+  if(cloudSettings.queue?.length||cloudSettings.boxes.some(vm=>vm.job==='Wartet auf VM'||['provisioning','cloning','archiving','init','provisioned'].includes(vm.state)))
+    loadCloud().catch(()=>{})
+},15000)

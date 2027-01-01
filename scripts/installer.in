@@ -76,6 +76,7 @@ set -eu
 cd /opt/happy-codex
 dc() { docker compose -p happy-codex -f compose.yaml "$@"; }
 case ${1:-status} in
+ desktop) dc exec -T dashboard node /tmp/desktop-link.mjs;;
  status) dc ps;;
  key) dc exec -T dashboard cat /home/node/admin.key; echo;;
  runner-shell) case ${2:-} in build|test) dc exec -u node -w /workspace "runner-$2" bash;; *) exit 1;; esac;;
@@ -128,5 +129,6 @@ fi
 ((ready)) || fail 'HTTPS noch nicht bestätigt. DNS, Firewall und sudo /opt/happy-codex/happy logs caddy prüfen.'
 curl --noproxy '*' --resolve "$domain:443:127.0.0.1" --max-time 10 -fsS "https://$domain/control/" | grep -F 'Leitstand' >/dev/null || fail 'Dashboard nicht erreichbar.'
 echo "Dashboard https://$domain/control/ · Happy Web https://$domain/"
+echo 'Variante D · Boat ist optional. Unter Cloud den Boat-Schlüssel hinterlegen. Plugins je Agent prüfen.'
 echo 'Admin-Schlüssel nur im privaten Terminal mit sudo /opt/happy-codex/happy key anzeigen.'
 echo 'In der App dieselbe Serveradresse setzen. Dann sudo /opt/happy-codex/happy login 1 ausführen und für 2, 3 und hub wiederholen.'

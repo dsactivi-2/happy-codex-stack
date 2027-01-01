@@ -50,8 +50,51 @@ x-agent: &agent
         fi
         touch /opt/installed
       fi
+      cat >/opt/plugins.mjs <<'HAPPY_FILE'
+      // Happy Desktop uses different APIs for standalone daemons and team catalogs.
+      // Return selected metadata only. Never forward paths, manifests or credentials.
+      export async function plugins(call,b){
+        const summary=({id,source,pluginId,version,name,status,installable,description})=>
+          ({id,source,pluginId,version,name,status,installable,description:description?.slice(0,300)})
+        let installed,catalog,team=false,manage=true
+        try{installed=(await call('plugins')).plugins}
+        catch(e){
+          if(e.message!=='not_found')throw e
+          return {supported:false,skills:(await call('skills')).skills.map(s=>s.name)}
+        }
+        try{catalog=await call('plugins/available')}
+        catch(e){
+          if(e.message!=='not_found')throw e
+          const data=await call('plugins/installations')
+          team=true
+          manage=data.canManage===true
+          catalog={sources:[{source:'Team',status:'online'}],plugins:installed.map(p=>({
+            pluginId:p.id,source:'team',version:p.version,name:p.name||p.id,description:p.description,
+            installable:manage&&p.kind!=='feature'
+          }))}
+          installed=data.installations.map(p=>({id:p.id,name:p.pluginName||p.plugin,source:'team',
+            pluginId:p.plugin,status:p.status}))
+        }
+        if(b.op==='list')return {supported:true,manage,installed:installed.map(summary),
+          catalog:catalog.plugins.map(summary),sources:catalog.sources.map(({source,status})=>({source,status}))}
+        if(!manage)throw Error('permission_denied')
+        const base=team?'plugins/installations':'plugins'
+        if(b.op==='remove'){
+          if(typeof b.id!=='string'||!installed.some(p=>p.id===b.id)||!/^[a-zA-Z0-9_-]{2,128}$$/.test(b.id))throw Error('unknown_plugin')
+          await call(base+'/'+b.id,team?undefined:{},'DELETE')
+          return {ok:true}
+        }
+        if(b.op!=='install')throw Error('unknown_action')
+        const {source,pluginId,version}=b
+        if(!catalog.plugins.some(p=>p.installable&&p.source===source&&p.pluginId===pluginId&&p.version===version))
+          throw Error('unknown_plugin')
+        await call(base,team?{plugin:pluginId}:{source,pluginId,version})
+        return {ok:true}
+      }
+      HAPPY_FILE
       cat >/opt/bridge.mjs <<'HAPPY_FILE'
       // Only a per-node Unix socket is shared with the management service.
+      import {plugins} from './plugins.mjs'
       import http from 'node:http'
       import net from 'node:net'
       import fs from 'node:fs'
@@ -106,10 +149,10 @@ x-agent: &agent
         if(!process.env.BRIDGE_ONLY) command(['run'])
         startBridge()
       }
-      function call(path,body){
+      function call(path,body,method=body===undefined?'GET':'POST'){
         const data=body==null?undefined:JSON.stringify(body)
         return new Promise((resolve,reject)=>{
-          const req=http.request({socketPath,path:'/v0/'+path,method:body===undefined?'GET':'POST',
+          const req=http.request({socketPath,path:'/v0/'+path,method,
             headers:{authorization:'Bearer '+read(dir+'token'),...(data?{'content-type':'application/json'}:{})}},res=>{
             let raw=''
             res.setEncoding('utf8')
@@ -150,6 +193,7 @@ x-agent: &agent
       }
       function valid(x){if(!x)throw Error('Ungültige Eingabe')}
       async function action(b){
+        if(b.action==='plugins')return plugins(call,b)
         if(b.action==='state'){
           const [{integration},{workspaces},{runners},modes]=await Promise.all([call('integrations/happy'),call('workspaces'),call('runners'),catalog()])
           return {status:integration.status,memory:metrics(),login:fs.existsSync(home+'/.codex/auth.json'),modes,
@@ -269,7 +313,7 @@ x-agent: &agent
       exec node /opt/bridge.mjs
       HAPPY_FILE
       chmod 755 /usr/local/bin/manage
-      chmod 644 /opt/start.sh /opt/bridge.mjs
+      chmod 644 /opt/plugins.mjs /opt/start.sh /opt/bridge.mjs
       chown --no-dereference node:node /home/node /workspace
       if [ "$$ROLE" != runner ]; then chown node:node /bridge; fi
       if [ "$$ROLE" = hub ]; then chown node:node /join-build /join-test; fi
@@ -352,7 +396,228 @@ services:
     command:
       - |
         cd /tmp
+        cat >desktop-link.mjs <<'HAPPY_FILE'
+        // Invoked only via docker compose exec -T. SSH carries newline-delimited JSON.
+        import http from 'node:http'
+        import {createInterface} from 'node:readline'
+        import fs from 'node:fs'
+        const socket='/tmp/desktop.sock'
+        const waiting=new Map()
+        let seq=0
+        const lines=createInterface({input:process.stdin})
+        lines.on('line',line=>{
+          const {id,data}=JSON.parse(line)
+          waiting.get(id)?.(data)
+        })
+        lines.on('close',()=>process.exit(0))
+        fs.rmSync(socket,{force:true})
+        http.createServer(async(req,res)=>{
+          try{
+            let raw=''
+            for await(const chunk of req.setEncoding('utf8'))raw+=chunk
+            const b=JSON.parse(raw)
+            if(b.action!=='plugins'||!['list','install','remove'].includes(b.op))throw Error()
+            const id=++seq
+            const timer=setTimeout(()=>waiting.get(id)?.({error:'Desktop antwortet nicht'}),16000)
+            waiting.set(id,data=>{
+              clearTimeout(timer)
+              waiting.delete(id)
+              res.end(JSON.stringify(data))
+            })
+            process.stdout.write(JSON.stringify({id,b})+'\n')
+          }catch{res.end('{"error":"Ungültige Anfrage"}')}
+        }).listen(socket)
+        HAPPY_FILE
+        cat >boat.mjs <<'HAPPY_FILE'
+        import fs from 'node:fs'
+        import {randomUUID} from 'node:crypto'
+
+        const active = new Set(['ready','idle','running'])
+        const check = (condition,message) => { if(!condition) throw new BoatError(message) }
+        export class BoatError extends Error {}
+
+        // Serialize mutations across tabs. A dedicated label scopes the list to this installation.
+        export function boatService(root,request=fetch){
+          const file=root+'/boat.json'
+          let cfg=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{
+            scope:randomUUID(),max:2,minutes:30,budget:10,environment:'',key:''
+          }
+          function save(next){
+            fs.writeFileSync(file+'.tmp',JSON.stringify(next),{mode:0o600})
+            fs.renameSync(file+'.tmp',file)
+            cfg=next
+          }
+          async function api(path,body,token=cfg.key,nonce){
+            const res=await request('https://boat.dev/api/v1/sandboxes'+path,{
+              method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(16000),
+              headers:{authorization:'Bearer '+token,'content-type':'application/json',
+                ...(nonce?{'Idempotency-Key':nonce}:{})},
+              body:body?JSON.stringify(body):undefined
+            })
+            const data=await res.json()
+            const code=data.error?.code||data.code
+            check(res.ok&&data.ok!==false,'Boat HTTP '+res.status+(/^[a-z_]{2,64}$$/.test(code)?' · '+code:''))
+            return data
+          }
+          async function list(token){
+            const data=await api('?limit=200&include=cost&label=happy_stack%3D'+cfg.scope,undefined,token)
+            check(Array.isArray(data.sandboxes),'Ungültige Boat-Antwort')
+            const boxes=data.sandboxes.filter(s=>s.labels?.happy_stack===cfg.scope).map(s=>({
+              job:cfg.pending?.[s.id]?"Wartet auf VM":cfg.results?.[s.id],id:s.id,name:s.name,state:s.state,type:s.type,until:s.archiveAfter,
+              snapshot:s.snapshotAvailable,usd:s.cost?.dollars,seconds:s.cost?.seconds
+            }))
+            return {boxes,partial:!!data.pageInfo?.hasMore}
+          }
+          async function provision(b,path=''){
+            const opts={type:b.size,ttlSeconds:cfg.minutes*60,labels:{happy_stack:cfg.scope},requireDiskRetention:true}
+            if(!path){
+              opts.visibility='private'
+              if(cfg.environment)opts.environment=cfg.environment
+              else opts.noEnv=true
+            }
+            const d=await api(path,opts,cfg.key,b.nonce)
+            const id=d.sandbox?.id||d.id
+            check(/^bx_[a-z0-9]{8}$$/.test(id),'Antwort prüfen · VM wurde möglicherweise gestartet')
+            return id
+          }
+          let busy=false
+          // Mark a job before sending. A lost HTTP reply must not cause a second paid prompt.
+          async function tick(){
+            if(busy||!cfg.key||(!Object.keys(cfg.pending||{}).length&&!cfg.queue?.length))return
+            busy=true
+            try{
+              const {boxes,partial}=await list()
+              const queue=cfg.queue||[]
+              if(queue.length){
+                const [job,...rest]=queue
+                const complete=!partial&&boxes.every(s=>Number.isFinite(s.usd))
+                if(Date.now()>job.until){
+                  save({...cfg,queue:rest,notice:'Wartezeit abgelaufen · '+job.nonce.slice(0,8)})
+                }else if(complete&&boxes.reduce((sum,s)=>sum+s.usd,0)<cfg.budget&&
+                  boxes.filter(s=>s.state!=='archived').length<cfg.max&&!Object.keys(cfg.pending||{}).length){
+                  // Reuse the original idempotency key after network failures.
+                  let id
+                  try{id=await provision(job)}
+                  catch(e){
+                    save({...cfg,notice:'VM-Start prüfen · '+job.nonce.slice(0,8)+' · '+(e instanceof BoatError?e.message:'Antwort ausstehend')})
+                    throw e
+                  }
+                  save({...cfg,queue:rest,notice:'Auftrag '+job.nonce.slice(0,8)+' auf '+id,
+                    pending:{...cfg.pending,[id]:{text:job.text,until:Date.now()+240000}}})
+                  return
+                }
+              }
+              for(const [id,job] of Object.entries(cfg.pending||{})){
+                const vm=boxes.find(s=>s.id===id)
+                if(!vm&&Date.now()<job.until)continue
+                if(vm&&!active.has(vm.state)&&Date.now()<job.until&&!['error','archived','cancelled'].includes(vm.state))continue
+                const pending={...cfg.pending},results={...cfg.results}
+                delete pending[id]
+                const eligible=vm&&active.has(vm.state)&&Date.now()<job.until&&!partial&&
+                  boxes.every(s=>Number.isFinite(s.usd))&&boxes.reduce((n,s)=>n+s.usd,0)<cfg.budget
+                results[id]=eligible?'Versand unbestätigt · Verlauf prüfen':'Nicht gesendet · Zeit, Status oder Limit prüfen'
+                save({...cfg,pending,results})
+                if(eligible){
+                  const response=await api('/'+id+'/prompt',{provider:'codex',prompt:job.text})
+                  save({...cfg,results:{...results,[id]:'Gesendet · '+response.promptId}})
+                }
+                break
+              }
+            }finally{busy=false}
+          }
+          const run=async b=>{
+
+            const op=b.op
+            if(op==='disconnect'){
+              check(!busy,'Aktion läuft')
+              save({...cfg,key:'',pending:{},results:{},queue:[],notice:''})
+              return {ok:true}
+            }
+            check(!busy,'Boat-Anfrage läuft bereits')
+            busy=true
+            try{
+              if(op==='settings'){
+                const key=b.key||cfg.key
+                check(typeof key==='string'&&/^[!-~]{10,512}$$/.test(key),'Boat-API-Schlüssel prüfen')
+                check(Number.isInteger(b.minutes)&&b.minutes>=5&&b.minutes<=120&&
+                  Number.isInteger(b.max)&&b.max>=1&&b.max<=10&&Number.isFinite(b.budget)&&b.budget>0&&
+                  typeof b.environment==='string'&&/^[a-zA-Z0-9_-]{0,64}$$/.test(b.environment),'Einstellungen prüfen')
+                check(!Object.keys(cfg.pending||{}).length&&!cfg.queue?.length,'Startauftrag noch offen')
+                await list(key)
+                save({...cfg,key,minutes:b.minutes,max:b.max,budget:b.budget,environment:b.environment})
+                return {ok:true}
+              }
+              const {max,minutes,budget,environment}=cfg
+              const settings={max,minutes,budget,environment,connected:!!cfg.key}
+              if(op==='list'&&!cfg.key)return {...settings,boxes:[]}
+              check(cfg.key,'Boat zuerst verbinden')
+              if(op==='cancel'){
+                save({...cfg,queue:(cfg.queue||[]).filter(j=>j.nonce!==b.nonce)})
+                return {ok:true}
+              }
+              const {boxes,partial}=await list()
+              const total=boxes.reduce((n,s)=>n+(s.usd||0),0)
+              if(op==='list')return {...settings,boxes,total,partial,notice:cfg.notice,queue:(cfg.queue||[]).map(({nonce,until,size})=>({nonce,until,size}))}
+              const vm=boxes.find(s=>s.id===b.id)
+              if(op!=='create'&&op!=='queue')check(vm&&/^bx_[a-z0-9]{8}$$/.test(b.id),'Unbekannte VM')
+              const path='/'+b.id
+              if(['create','fork','resume','prompt','queue'].includes(op)){
+                check(b.confirm===true,'Kostenpflichtige Aktion bestätigen')
+                check(!partial&&boxes.every(s=>Number.isFinite(s.usd))&&total<budget,'Kosten unvollständig oder Monatsgrenze erreicht')
+                if(op!=='prompt'&&op!=='queue')check(boxes.filter(s=>s.state!=='archived').length<max,'VM-Limit erreicht')
+              }
+              if(['create','fork','queue'].includes(op)){
+                check(['small','default'].includes(b.size)&&/^[0-9a-f-]{36}$$/.test(b.nonce),'Größe oder Vorgangs-ID ungültig')
+                check(!b.text||(op!=='fork'&&typeof b.text==='string'&&b.text.length<=12000&&cfg.environment),'Für den Startauftrag eine Boat-Umgebung mit Codex-Zugang auswählen')
+                if(op==='queue'){
+                  const queue=cfg.queue||[]
+                  check(typeof b.text==='string'&&b.text.trim()&&queue.length<10&&!queue.some(j=>j.nonce===b.nonce),'Auftrag fehlt, doppelt oder Warteschlange voll')
+                  save({...cfg,queue:[...queue,{size:b.size,text:b.text,nonce:b.nonce,until:Date.now()+3600000}]})
+                  return {ok:true}
+                }
+                const id=await provision(b,op==='create'?'':path+'/fork')
+                if(b.text)save({...cfg,pending:{...cfg.pending,[id]:{text:b.text,until:Date.now()+240000}}})
+                return {id}
+              }
+              if(op==='resume'){
+                check(vm.state==='archived','VM ist nicht archiviert')
+                await api(path+'/resume',{ttlSeconds:minutes*60})
+              }else if(op==='stop'){
+                if(cfg.pending?.[b.id]){
+                  const pending={...cfg.pending}
+                  delete pending[b.id]
+                  save({...cfg,pending})
+                }
+                await api(path+'/stop',{requireDiskRetention:true})
+              }else if(op==='events'){
+                const d=await api(path+'/events?limit=40&sort=desc')
+                return {items:d.events.map(e=>({type:e.type,text:typeof e.data?.content==='string'?e.data.content.slice(0,6000):''})).reverse()}
+              }else{
+                check(active.has(vm.state),'VM ist noch nicht bereit')
+                if(op==='prompt'){
+                  check(typeof b.text==='string'&&b.text.trim()&&b.text.length<=12000,'Auftrag prüfen')
+                  const d=await api(path+'/prompt',{provider:'codex',prompt:b.text})
+                  return {id:d.promptId}
+                }else if(op==='interrupt'){
+                  await api(path+'/interrupt',{})
+                }else if(op==='desktop'){
+                  const d=await api(path+'/desktop?vnc=1',{publicAccess:false})
+                  check(!d.provisioning&&d.desktopUrl,'Desktop startet. Bitte erneut öffnen.')
+                  const url=new URL(d.desktopUrl)
+                  check(url.protocol==='https:'&&!url.username&&!url.password,'Desktop-URL ungültig')
+                  return {url:url.href}
+                }else throw new BoatError('Unbekannte Aktion')
+              }
+              return {ok:true}
+            }finally{busy=false}
+          }
+          return Object.assign(run,{tick})
+        }
+        HAPPY_FILE
         cat >server.mjs <<'HAPPY_FILE'
+        import {boatService,BoatError} from './boat.mjs'
+        const boat=boatService(process.env.STATE_DIR||'/state')
+        setInterval(()=>boat.tick().catch(()=>{}),10000).unref()
         import http from 'node:http'
         import fs from 'node:fs'
         import {randomBytes,timingSafeEqual} from 'node:crypto'
@@ -366,7 +631,7 @@ services:
         const assets=new Map(['index.html','app.js','style.css'].map(f=>[f,fs.readFileSync(fileURLToPath(new URL(f,import.meta.url)))]))
         function bridge(node,body){
           return new Promise((resolve,reject)=>{
-            const req=http.request({socketPath:root+'/'+node+'/api.sock',path:'/',method:'POST',agent:false},res=>{
+            const req=http.request({socketPath:node==='desktop'?'/tmp/desktop.sock':root+'/'+node+'/api.sock',path:'/',method:'POST',agent:false},res=>{
               let s=''
               res.setEncoding('utf8')
               res.on('error',reject)
@@ -376,7 +641,7 @@ services:
             req.setTimeout(18000,()=>req.destroy(Error('Timeout'))).on('error',reject).end(JSON.stringify(body))
           })
         }
-        const allowed=new Set(['pair','messages','new','send','abort','project'])
+        const allowed=new Set(['plugins','pair','messages','new','send','abort','project'])
         http.createServer(async(req,res)=>{
           const json=(status,value)=>res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(value))
           res.setHeader('Cache-Control','no-store')
@@ -397,9 +662,17 @@ services:
             let s=''
             for await(const chunk of req.setEncoding('utf8')){s+=chunk;if(s.length>65536)return json(413,{})}
             const b=JSON.parse(s)
+            if(b.action==='boat'){
+              try{return json(200,await boat(b))}
+              catch(e){return json(400,{error:e instanceof BoatError?e.message:'Boat nicht erreichbar. Vor erneutem Start Status prüfen.'})}
+            }
             if(b.action==='state'){
               const info=await Promise.all(nodes.map(async n=>[n,await bridge(n,b).catch(()=>({error:'Offline'}))]))
               return json(200,Object.fromEntries(info))
+            }
+            if(b.action==='plugins'&&b.node==='desktop'){
+              const result=await bridge('desktop',b).catch(()=>({error:'Desktop getrennt. Auf dem PC node desktop.mjs benutzer@server starten.'}))
+              return json(result.error?400:200,result)
             }
             if(!allowed.has(b.action)||!nodes.includes(b.node))return json(400,{error:'Ungültige Aktion'})
             const data=await bridge(b.node,b)
@@ -416,6 +689,38 @@ services:
         <main>
         <form id="auth" class="box"><span class="label">ADMINISTRATION</span><h1>Anmelden</h1><p>Auf dem Server mit <code>sudo /opt/happy-codex/happy key</code> anzeigen.</p><input id="key" required type="password" autocomplete="current-password" placeholder="Zugangsschlüssel" aria-label="Zugangsschlüssel"><button class="primary">Anmelden →</button><p id="loginerror" role="alert"></p></form>
         <section id="desk" hidden>
+        <nav id="tabs" aria-label="Verwaltung"><button data-page="local" class="active">Agenten</button><button data-page="cloud">Boat Cloud</button><button data-page="plugins">Plugins</button></nav>
+        <section id="cloud" hidden>
+        <div class="row"><h1>Boat Cloud</h1><button id="reloadCloud">Aktualisieren</button></div>
+        <div class="box">
+        <div class="row"><strong id="cost">Verbindung prüfen</strong><a href="https://boat.dev/dashboard" target="_blank" rel="noreferrer">Boat Dashboard ↗</a></div>
+        <details id="settings"><summary>Zugang und Limits</summary>
+        <form id="boatConfig">
+        <label>Boat-API-Schlüssel<input type="password" name="secret" autocomplete="off" placeholder="Zum Beibehalten leer lassen"></label>
+        <label>Boat-Umgebung für neue VMs<input name="environment" pattern="[a-zA-Z0-9_\-]{1,64}" placeholder="Leer = ohne Kontozugänge"></label>
+        <label>Max. aktive VMs<input name="max" type="number" required min="1" max="10"></label>
+        <label>Auto-Stopp in Minuten<input name="minutes" type="number" required min="5" max="120"></label>
+        <label>Startgrenze in USD pro Monat<input name="budget" type="number" required min="0.01" step="0.01"></label>
+        <button class="primary">Speichern und prüfen</button>
+        </form>
+        <p>Für Codex eine passende Umgebung mit Zugang bei Boat einrichten. Eine Desktop-Anmeldung wird nicht übertragen. Laufende Aufträge können den Auto-Stopp verschieben. Die Grenze blockiert neue Aufträge und Starts anhand gemeldeter VM-Kosten. Laufende Kosten und Modellgebühren sind nicht gedeckelt.</p>
+        <button id="disconnect">Zugang entfernen</button>
+        </details></div>
+        <div id="provision" hidden class="box">
+        <div class="row"><strong>Neue private VM</strong><select id="size" aria-label="VM-Größe"><option value="small">Small</option><option value="default">Standard</option></select></div>
+        <textarea id="initial" maxlength="12000" placeholder="Optionaler Codex-Auftrag für eine neue VM" aria-label="Startauftrag"></textarea>
+        <div class="actions"><button class="primary" id="launch">VM starten</button><button id="queue">Auftrag einreihen</button></div>
+        <p>Jeder eingereihte Auftrag startet automatisch eine eigene VM, sobald ein Platz frei ist. Wartezeit bis zu einer Stunde. VMs stoppen nach dem Boat-Zeitlimit.</p>
+        <div id="jobs"></div>
+        </div>
+        <div id="machines"></div>
+        </section>
+        <section id="plugins" hidden>
+        <div class="row"><h1>Plugins</h1><select id="machine" aria-label="Computer"></select><button id="reloadPlugins">Aktualisieren</button></div>
+        <div id="catalog" class="box"></div>
+        </section>
+        <section id="local">
+
         <div class="row"><h1>Übersicht</h1><button id="refresh">↻ Aktualisieren</button></div>
         <div id="nodes"></div>
         <div class="row"><h2>Compute-Runner</h2><small id="time"></small></div><div id="runners"></div>
@@ -426,7 +731,7 @@ services:
         <div id="timeline"></div>
         <form id="send" hidden><textarea required maxlength="12000" placeholder="Nachricht an den Agenten …" aria-label="Nachricht"></textarea><div class="row"><select id="models" aria-label="Modell"></select><button class="primary">Senden →</button></div></form>
         <p id="notice"></p></article></div>
-        </section></main>
+        </section></section></main>
         <dialog><div class="row"><strong id="heading"></strong><button id="close" aria-label="Schließen">✕</button></div>
         <form id="project"><label>GitHub-Repository (optional)<input id="repo" placeholder="owner/repository" maxlength="140"></label><p>Leer lassen, um /workspace zu öffnen. Private Repos benötigen Git-Zugriff auf dem Ziel.</p><select id="runner" aria-label="Ausführungsort"></select><button class="primary">Projekt öffnen</button></form>
         <form id="session"><label>Titel der Sitzung<input id="name" required maxlength="100"></label><button class="primary">Sitzung anlegen</button></form>
@@ -436,6 +741,18 @@ services:
         HAPPY_FILE
         cat >style.css <<'HAPPY_FILE'
         *{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#16282a;font:15px/1.45 system-ui,sans-serif}header,.row,nav,.metric{display:flex;align-items:center;justify-content:space-between;gap:10px}header{padding:16px max(4%,calc((100% - 1180px)/2));border-bottom:1px solid #dbe2e4;background:white}b{font-size:20px;letter-spacing:-.6px}i{font-style:normal;color:#008065;font-size:27px;vertical-align:middle}small,p,.label{font-size:13px;color:#52686d;font-weight:450;letter-spacing:0}a{color:#006a57;text-decoration:none;font-weight:600;font-size:14px}main{max-width:1220px;margin:30px auto;padding:0 20px 48px}h1,h2{letter-spacing:-.8px;margin:20px 0 14px}h2{font-size:21px}.box,dialog,#nodes button,.metric{background:white;border:1px solid #d7e1e2;border-radius:15px;padding:20px;min-width:0}.label{letter-spacing:1px;font-weight:650;color:#007b60}#auth{max-width:410px;margin:10vh auto;padding:32px}#auth button,dialog form button{width:100%;margin-top:10px}button,textarea,select,input{font:inherit;background:white;border:1px solid #cddada;border-radius:9px;color:inherit;padding:9px 13px;max-width:100%}button{cursor:pointer;font-size:14px;font-weight:550}button:hover{background:#ecf4f3}button:disabled{opacity:.45;cursor:default}button.primary{background:#006d58;color:white;border-color:transparent}#nodes,.split,#runners{display:grid;gap:14px;grid-template-columns:repeat(4,1fr)}#nodes button{text-align:left;display:grid;gap:12px}#nodes button.active{border-color:#008167;box-shadow:0 0 0 1px #008167;background:#f6fffb}#nodes strong{font-size:18px}em{display:inline-block;font:600 12px system-ui;color:#00745a;background:#dcf5ea;border-radius:20px;padding:5px 10px}.off{background:#f7eee2;color:#87521f}#runners{grid-template-columns:1fr 1fr}.metric{padding:14px 18px}.split{grid-template-columns:32% 1fr}.project{margin-top:18px;padding-top:14px;border-top:1px solid #e2e6e8}.project button{border:none;text-align:left;overflow-wrap:anywhere}.thread{width:100%;display:flex;justify-content:space-between;gap:10px}.thread.active{background:#e0f3ed;color:#005b48}#timeline{height:330px;overflow:auto;padding:14px 0}#timeline div{white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0;padding:14px;background:#f3f5f6;border-radius:10px}#timeline div.user{background:#e5f7ef;margin-left:8%}#timeline small{display:block;margin-bottom:6px}input,textarea{display:block;width:100%;margin:10px 0}textarea{resize:vertical;min-height:88px}select{min-width:0}dialog{width:min(420px,95vw);color:inherit}dialog::backdrop{background:#15333566}dialog form{margin-top:22px}img{width:100%}#toast{position:fixed;bottom:12px;left:5%;background:#712e23;color:white;padding:14px;border-radius:10px;z-index:5}#loginerror{color:#912d20}[hidden]{display:none!important}@media(max-width:800px){#nodes{grid-template-columns:repeat(2,1fr)}.split,#runners{grid-template-columns:1fr}#nodes button{padding:12px}header small{display:none}main{margin-top:0;padding:0 12px}.box{padding:14px}.row{flex-wrap:wrap}.metric{flex-wrap:wrap}#send select{max-width:65%}}
+
+        #tabs,.actions,#boatConfig{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-start;align-items:center}
+        #tabs{padding-top:16px}#tabs .active{color:white;background:#125047}
+        #cloud .box,#catalog{margin-bottom:16px;overflow-wrap:anywhere}
+        #settings summary{color:#006a57;cursor:pointer;margin:14px 0}
+        #boatConfig label{flex:1 1 175px;font-size:13px}#boatConfig label:first-child{flex-basis:100%}
+        #cloud .box+.box,#machines{margin-top:16px}
+        #machines pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;background:#f4f6f7;padding:12px;border-radius:10px}
+        #catalog .row{border-top:1px solid #d7e1e2;padding:14px 0}
+        #catalog .row div{min-width:0}#catalog small,#machines small{display:block;margin-top:5px}
+        #cloud textarea{min-height:64px}
+        @media(max-width:500px){#tabs{gap:5px}#tabs button{padding:9px;font-size:14px}#boatConfig label{flex-basis:100%}}
         HAPPY_FILE
         cat >app.js <<'HAPPY_FILE'
         const $$=s=>document.querySelector(s)
@@ -455,13 +772,14 @@ services:
           errorTimer=setTimeout(()=>{box.hidden=true},6500)
         }
         async function api(action,more={}){
-          const response=await fetch('api',{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json'},body:JSON.stringify({node,action,...more}),signal:AbortSignal.timeout(22000)})
+          const response=await fetch('api',{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json'},body:JSON.stringify({node,action,...more}),signal:AbortSignal.timeout(40000)})
           if(response.status===401){logout();throw Error('Zugangsschlüssel prüfen')}
           const data=await response.json()
           if(!response.ok)throw Error(data.error||'Die Anfrage ist fehlgeschlagen.')
           return data
         }
         function logout(){
+          clearCloud()
           key=''
           $$('#key').value=''
           $$('#auth').hidden=false
@@ -540,7 +858,7 @@ services:
           if(nearEnd)pane.scrollTop=pane.scrollHeight
         }
         async function refresh(){
-          if(!key||reading)return
+          if(!key||reading||page!=="local")return
           reading=true
           try{
             const result=await api('state')
@@ -610,6 +928,185 @@ services:
           }catch(e){report(e)}
         }
         setInterval(()=>{if(!document.hidden&&key)refresh().catch(report)},10000)
+
+        let page='local',generation=0,cloudSettings
+        function clearCloud(){
+          generation++
+          page='local'
+          cloudSettings=null
+          $$('#boatConfig').reset()
+          $$('#initial').value=''
+          $$('#jobs').replaceChildren()
+          $$('#machines').replaceChildren()
+          $$('#catalog').replaceChildren()
+          $$('#cost').textContent=''
+          $$('#provision').hidden=true
+          tabs()
+        }
+        function tabs(){
+          for(const b of document.querySelectorAll('#tabs button')){
+            b.classList.toggle('active',b.dataset.page===page)
+            $$('#'+b.dataset.page).hidden=b.dataset.page!==page
+          }
+        }
+        for(const b of document.querySelectorAll('#tabs button'))b.onclick=()=>{
+          generation++
+          page=b.dataset.page
+          tabs()
+          if(page==='cloud')loadCloud(true).catch(report)
+          if(page==='plugins')loadPlugins().catch(report)
+          if(page==='local')refresh().catch(report)
+        }
+        const boat=(op,params={})=>api('boat',{op,...params})
+        function operation(label,fn){
+          const b=button(label,async()=>{
+            b.disabled=true
+            try{await fn()}catch(e){report(e)}finally{b.disabled=false}
+          })
+          return b
+        }
+        function paid(label){
+          return confirm(label+'? Es können Kosten bei Boat und für Codex entstehen.')
+        }
+        async function loadCloud(fill=false){
+          const version=generation
+          const d=await boat('list')
+          if(!key||version!==generation)return
+          cloudSettings=d
+          $$('#cost').textContent=d.connected?
+            d.boxes.filter(x=>x.state!=='archived').length+' / '+d.max+' aktiv · '+d.total.toFixed(3)+' USD im Monat'+(d.partial?' · Liste unvollständig':''):
+            'Boat verbinden'
+          $$('#provision').hidden=$$('#disconnect').hidden=!d.connected
+          if(fill){
+            const form=$$('#boatConfig')
+            for(const k of ['environment','max','minutes','budget'])form.elements[k].value=d[k]
+            form.elements.secret.value=''
+            $$('#settings').open=!d.connected
+          }
+          $$('#jobs').replaceChildren(el('p',d.notice||''),...(d.queue||[]).map(job=>{
+            const row=el('div','','row')
+            row.append(el('small',job.nonce.slice(0,8)+' · '+job.size+' · wartet bis '+new Date(job.until).toLocaleTimeString()),
+              operation('Zurückziehen',async()=>{await boat('cancel',{nonce:job.nonce});await loadCloud()}))
+            return row
+          }))
+          const list=$$('#machines')
+          const drafts=new Map([...list.querySelectorAll('textarea')].map(t=>[t.dataset.vm,t.value]))
+          list.replaceChildren(...d.boxes.map(vm=>{
+            const box=el('article','','box'),top=el('div','','row'),buttons=el('div','','actions')
+            top.append(el('strong',vm.name||vm.id),el('em',vm.state))
+            box.append(top,el('small',[vm.id,vm.type,vm.job,vm.usd!=null?vm.usd.toFixed(3)+' USD':'Kosten offen',
+              vm.until?'Auto-Stopp '+new Date(vm.until).toLocaleString('de-DE'):'',vm.snapshot?'Snapshot vorhanden':''].filter(Boolean).join(' · ')))
+            const run=async(op,args={})=>{await boat(op,{id:vm.id,...args});await loadCloud()}
+            if(vm.state==='archived')buttons.append(operation('Fortsetzen',async()=>{
+              if(paid('VM fortsetzen'))await run('resume',{confirm:true})
+            }))
+            if(vm.snapshot)buttons.append(operation('Klonen',async()=>{
+              if(paid('VM mit ihren Daten und ihrer Umgebung klonen'))await run('fork',{confirm:true,size:$$('#size').value,nonce:crypto.randomUUID()})
+            }))
+            if(['ready','idle','running'].includes(vm.state)&&vm.job!=='Wartet auf VM'){
+              const t=el('textarea')
+              t.placeholder='Auftrag für Codex auf dieser VM'
+              t.maxLength=12000
+              t.dataset.vm=vm.id
+              t.value=drafts.get(vm.id)||''
+              box.append(t)
+              buttons.append(operation('Codex starten',async()=>{
+                if(!t.value.trim()||!paid('Auftrag an Boat senden'))return
+                await boat('prompt',{id:vm.id,text:t.value,confirm:true})
+                t.value=''
+                await loadCloud()
+              }),operation('Desktop',async()=>{
+                const {url}=await boat('desktop',{id:vm.id})
+                if(!key||generation!==version)return
+                const link=el('a','Privaten Desktop öffnen ↗')
+                Object.assign(link,{href:url,target:'_blank',rel:'noreferrer noopener'})
+                buttons.append(link)
+                setTimeout(()=>link.remove(),60000)
+              }),operation('Unterbrechen',async()=>{
+                if(confirm('Alle Agentenaufträge dieser VM unterbrechen?'))await run('interrupt')
+              }),operation('Stoppen',async()=>{
+                if(confirm('VM mit Snapshot stoppen?'))await run('stop')
+              }))
+            }
+            const log=el('pre')
+            log.hidden=true
+            buttons.append(operation('Verlauf',async()=>{
+              const data=await boat('events',{id:vm.id})
+              log.textContent=data.items.map(e=>e.type+'  '+e.text).join('\n')||'Keine Ereignisse'
+              log.hidden=false
+            }))
+            box.append(buttons,log)
+            return box
+          }))
+          if(d.connected&&!d.boxes.length)list.append(el('p','Noch keine VMs dieser Installation.'))
+        }
+        submit('boatConfig',async()=>{
+          const f=$$('#boatConfig').elements
+          try{await boat('settings',{key:f.secret.value.trim(),environment:f.environment.value.trim(),max:+f.max.value,minutes:+f.minutes.value,budget:+f.budget.value})}
+          finally{f.secret.value=''}
+          await loadCloud(true)
+        })
+        $$('#reloadCloud').onclick=()=>loadCloud().catch(report)
+        $$('#disconnect').onclick=async()=>{
+          if(!confirm('Zugang entfernen und wartende Aufträge verwerfen? Laufende VMs bleiben kostenpflichtig und müssen bei Boat gestoppt werden.'))return
+          try{await boat('disconnect');await loadCloud(true)}catch(e){report(e)}
+        }
+        $$('#queue').onclick=$$('#launch').onclick=async e=>{
+          const text=$$('#initial').value.trim(),b=e.currentTarget
+          const queue=b.id==='queue'
+          if(queue&&!text)return report(Error('Bitte einen Auftrag eingeben.'))
+          if(!paid((queue?'Bei freier Kapazität automatisch eine ':'')+'VM mit '+(cloudSettings.environment||'keiner Umgebung')+(text?' und Codex-Auftrag':'')+' starten'))return
+          b.disabled=true
+          try{
+            await boat(queue?'queue':'create',{size:$$('#size').value,nonce:crypto.randomUUID(),confirm:true,text})
+            $$('#initial').value=''
+            await loadCloud()
+          }catch(err){report(err)}finally{b.disabled=false}
+        }
+        for(const [value,label] of Object.entries({...names,desktop:"Happy Desktop · SSH"}))$$('#machine').add(new Option(label,value))
+        async function loadPlugins(){
+          const target=$$('#machine').value,version=++generation,box=$$('#catalog')
+          const invoke=(op,args={})=>api('plugins',{node:target,op,...args})
+          box.replaceChildren(el('p','Katalog wird geladen …'))
+          let d
+          try{d=await invoke('list')}catch(e){
+            if(key&&version===generation)box.textContent=e.message
+            return
+          }
+          if(!key||version!==generation)return
+          box.replaceChildren()
+          if(!d.supported){
+            box.append(el('strong','Dieser Happy Agent bietet keine Plugin-API an.'),
+              el('p','Plugins sind an den jeweiligen Computer gebunden. Boat lässt sich direkt im Tab Boat Cloud einrichten.'),
+              el('small','Skills · '+(d.skills.join(', ')||'Keine')))
+            return
+          }
+          box.append(el('small',d.sources.map(s=>s.source+' · '+s.status).join(' / ')))
+          for(const [heading,items,remove] of [['Installiert',d.installed,true],['Katalog',d.catalog,false]]){
+            box.append(el('h2',heading+' · '+items.length))
+            for(const p of items){
+              const row=el('div','','row'),info=el('div'),label=remove?'Entfernen':'Installieren'
+              info.append(el('strong',p.name),el('small',[p.source,p.version,p.status].filter(Boolean).join(' · ')),el('p',p.description))
+              const act=operation(label,async()=>{
+                if(!confirm(label+' · '+p.name+' auf '+(names[target]||'Happy Desktop')+'? '+(remove?'Zugehörige Skills werden entfernt.':'Nur vertrauenswürdige Plugins installieren.')))return
+                const result=await invoke(remove?'remove':'install',{id:p.id,pluginId:p.pluginId,source:p.source,version:p.version})
+                if(!result.ok)throw Error('Plugin-API nicht verfügbar')
+                await loadPlugins()
+              })
+              act.disabled=d.manage===false||!remove&&!p.installable
+              row.append(info,act)
+              box.append(row)
+            }
+          }
+        }
+        $$('#reloadPlugins').onclick=$$('#machine').onchange=()=>loadPlugins().catch(e=>{$$('#catalog').textContent=e.message})
+
+        setInterval(()=>{
+          if(!key||page!=='cloud'||document.hidden||!cloudSettings?.connected||$$('#settings').open)return
+          if($$('#machines').contains(document.activeElement)||$$('#machines a, #machines pre:not([hidden])'))return
+          if(cloudSettings.queue?.length||cloudSettings.boxes.some(vm=>vm.job==='Wartet auf VM'||['provisioning','cloning','archiving','init','provisioned'].includes(vm.state)))
+            loadCloud().catch(()=>{})
+        },15000)
         HAPPY_FILE
         exec node server.mjs
   happy:
@@ -815,6 +1312,7 @@ set -eu
 cd /opt/happy-codex
 dc() { docker compose -p happy-codex -f compose.yaml "$@"; }
 case ${1:-status} in
+ desktop) dc exec -T dashboard node /tmp/desktop-link.mjs;;
  status) dc ps;;
  key) dc exec -T dashboard cat /home/node/admin.key; echo;;
  runner-shell) case ${2:-} in build|test) dc exec -u node -w /workspace "runner-$2" bash;; *) exit 1;; esac;;
@@ -867,5 +1365,6 @@ fi
 ((ready)) || fail 'HTTPS noch nicht bestätigt. DNS, Firewall und sudo /opt/happy-codex/happy logs caddy prüfen.'
 curl --noproxy '*' --resolve "$domain:443:127.0.0.1" --max-time 10 -fsS "https://$domain/control/" | grep -F 'Leitstand' >/dev/null || fail 'Dashboard nicht erreichbar.'
 echo "Dashboard https://$domain/control/ · Happy Web https://$domain/"
+echo 'Variante D · Boat ist optional. Unter Cloud den Boat-Schlüssel hinterlegen. Plugins je Agent prüfen.'
 echo 'Admin-Schlüssel nur im privaten Terminal mit sudo /opt/happy-codex/happy key anzeigen.'
 echo 'In der App dieselbe Serveradresse setzen. Dann sudo /opt/happy-codex/happy login 1 ausführen und für 2, 3 und hub wiederholen.'

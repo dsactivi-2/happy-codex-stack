@@ -36,15 +36,26 @@ const remote='docker exec -i happy-codex-dashboard-1 node /tmp/desktop-link.mjs'
 const ssh=spawn('ssh',['-T',host,process.argv.includes('--sudo')?'sudo -n /opt/happy-codex/happy desktop':remote],{stdio:['pipe','pipe','inherit']})
 ssh.on('exit',code=>process.exit(code??1))
 console.log(manage?'Plugin-Änderungen erlaubt':'Nur Lesezugriff','· Strg+C zum Trennen')
-for await(const line of createInterface({input:ssh.stdout})){
+// Reads may overlap. Don't queue mutations that could execute after a client timeout.
+let reading=0,writing=false
+async function handle(line){
   let id,data
   try{
     const packet=JSON.parse(line)
-    if(!Number.isSafeInteger(packet?.id)||!packet.b)continue
+    if(!Number.isSafeInteger(packet?.id)||!packet.b)return
     id=packet.id
     const b=packet.b
-    if(!manage&&b.op!=='list')data={error:'Desktop ist im Lesemodus'}
-    else data=await plugins(call,b)
-  }catch{if(id===undefined)continue;data={error:'Desktop-Anfrage abgelehnt'}}
-  ssh.stdin.write(JSON.stringify({id,data})+'\n')
+    const read=b.op==='list'
+    if(!manage&&!read)data={error:'Desktop ist im Lesemodus'}
+    else if(writing||reading>=4||(!read&&reading))data={error:'Desktop ausgelastet. Bitte erneut versuchen.'}
+    else{
+      if(read)reading++
+      else writing=true
+      try{data=await plugins(call,b)}
+      finally{if(read)reading--;else writing=false}
+    }
+  }catch{if(id===undefined)return;data={error:'Desktop-Anfrage abgelehnt'}}
+  if(ssh.stdin.writable)ssh.stdin.write(JSON.stringify({id,data})+'\n')
 }
+ssh.stdin.on('error',()=>ssh.kill())
+for await(const line of createInterface({input:ssh.stdout}))void handle(line)

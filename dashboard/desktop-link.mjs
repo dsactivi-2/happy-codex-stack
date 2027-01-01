@@ -1,7 +1,7 @@
 // Invoked only via docker compose exec -T. SSH carries newline-delimited JSON.
 import http from 'node:http'
 import {createInterface} from 'node:readline'
-const socket='/tmp/desktop.sock'
+const socket='\0happy-desktop-plugins'
 const waiting=new Map()
 let seq=0
 const lines=createInterface({input:process.stdin})

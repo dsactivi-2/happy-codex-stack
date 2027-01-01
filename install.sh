@@ -66,7 +66,15 @@ x-agent: &agent
         try{catalog=await call('plugins/available');installed=entries}
         catch(e){
           if(e.message!=='not_found')throw e
-          const data=await call('plugins/installations')
+          let data
+          try{data=await call('plugins/installations')}
+          catch(err){
+            if(err.message!=='not_found')throw err
+            if(b.op!=='list')throw Error('permission_denied')
+            return {supported:true,manage:false,installed:entries.map(summary),catalog:[],
+              sources:[{source:'Lokaler Katalog',status:'nicht verfügbar · nur Lesen'}]}
+          }
+          if(!Array.isArray(data.installations))throw Error('invalid_team_response')
           team=true
           manage=data.canManage===true
           catalog={sources:[{source:'Team',status:'online'}],plugins:entries.map(p=>({
@@ -402,7 +410,7 @@ services:
         // Invoked only via docker compose exec -T. SSH carries newline-delimited JSON.
         import http from 'node:http'
         import {createInterface} from 'node:readline'
-        const socket='/tmp/desktop.sock'
+        const socket='\0happy-desktop-plugins'
         const waiting=new Map()
         let seq=0
         const lines=createInterface({input:process.stdin})
@@ -657,7 +665,7 @@ services:
         const assets=new Map(['index.html','app.js','style.css'].map(f=>[f,fs.readFileSync(fileURLToPath(new URL(f,import.meta.url)))]))
         function bridge(node,body){
           return new Promise((resolve,reject)=>{
-            const req=http.request({socketPath:node==='desktop'?'/tmp/desktop.sock':root+'/'+node+'/api.sock',path:'/',method:'POST',agent:false},res=>{
+            const req=http.request({socketPath:node==='desktop'?'\0happy-desktop-plugins':root+'/'+node+'/api.sock',path:'/',method:'POST',agent:false},res=>{
               let s=''
               res.setEncoding('utf8')
               res.on('error',reject)

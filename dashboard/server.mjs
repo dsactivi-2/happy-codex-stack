@@ -14,7 +14,7 @@ if(!/^[\w-]{40}$/.test(key))throw Error('Admin-Schlüssel ungültig')
 const assets=new Map(['index.html','app.js','style.css'].map(f=>[f,fs.readFileSync(fileURLToPath(new URL(f,import.meta.url)))]))
 function bridge(node,body){
   return new Promise((resolve,reject)=>{
-    const req=http.request({socketPath:node==='desktop'?'/tmp/desktop.sock':root+'/'+node+'/api.sock',path:'/',method:'POST',agent:false},res=>{
+    const req=http.request({socketPath:node==='desktop'?'\0happy-desktop-plugins':root+'/'+node+'/api.sock',path:'/',method:'POST',agent:false},res=>{
       let s=''
       res.setEncoding('utf8')
       res.on('error',reject)

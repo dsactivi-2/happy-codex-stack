@@ -13,7 +13,15 @@ export async function plugins(call,b){
   try{catalog=await call('plugins/available');installed=entries}
   catch(e){
     if(e.message!=='not_found')throw e
-    const data=await call('plugins/installations')
+    let data
+    try{data=await call('plugins/installations')}
+    catch(err){
+      if(err.message!=='not_found')throw err
+      if(b.op!=='list')throw Error('permission_denied')
+      return {supported:true,manage:false,installed:entries.map(summary),catalog:[],
+        sources:[{source:'Lokaler Katalog',status:'nicht verfügbar · nur Lesen'}]}
+    }
+    if(!Array.isArray(data.installations))throw Error('invalid_team_response')
     team=true
     manage=data.canManage===true
     catalog={sources:[{source:'Team',status:'online'}],plugins:entries.map(p=>({

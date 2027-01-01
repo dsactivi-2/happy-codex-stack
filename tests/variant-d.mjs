@@ -132,3 +132,14 @@ test('Team catalog and installed plugins are separate, installation uses the Des
   assert.equal(d.catalog[0].pluginId,'boat')
   await plugins(call,{...d.catalog[0],op:'install'})
 })
+
+test('Older desktop daemon without a catalog remains read-only',async()=>{
+  const legacy=async path=>{
+    if(path==='plugins')return {plugins:[{id:'abc123',name:'Test'}]}
+    throw Error('not_found')
+  }
+  const d=await plugins(legacy,{op:'list'})
+  assert.equal(d.manage,false)
+  assert.equal(d.installed[0].name,'Test')
+  await assert.rejects(plugins(legacy,{op:'remove',id:'abc123'}),/permission_denied/)
+})

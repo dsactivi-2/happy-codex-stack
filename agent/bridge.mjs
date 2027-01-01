@@ -96,7 +96,7 @@ async function catalog(){
       if(p.type==='codex'){
         if(!m.id.startsWith(role==='hub'?'openai/':'codex-cli/'))continue
       }else if(p.type!=='claude'&&!(role==='hub'&&['openrouter','mistral'].includes(providerId)))continue
-      modes.push({providerId,modelId:m.id,effort:info.defaultEffort||info.efforts[0],serviceTier:null,permissionMode:'auto'})
+      modes.push({providerId,modelId:m.id,effort:info.defaultEffort||info.efforts?.[0]||null,serviceTier:null,permissionMode:'auto'})
     }
   }
   return modes
@@ -107,7 +107,7 @@ async function action(b){
   if(b.action==='plugins')return plugins(call,b)
   if(b.action==='state'){
     const [{integration},{workspaces},{runners},modes]=await Promise.all([call('integrations/happy'),call('workspaces'),call('runners'),catalog()])
-    return {status:integration.status,memory:metrics(),login:modes.some(m=>m.providerId==='codex'),modes,
+    return {status:integration.status,memory:metrics(),login:await login.handle({provider:'codex',op:'status'}).then(s=>s.linked).catch(()=>fs.existsSync(home+'/.codex/auth.json')),modes,
       runners:runners.map(({id,status,machine})=>({id,status,host:machine?.hostname,platform:machine?.platform})),
       projects:workspaces.filter(w=>w.status==='active'&&!w.botId).map(w=>({
         id:w.id,name:w.name,runner:w.compute?.runnerId,init:w.initialization?.status,

@@ -419,20 +419,20 @@ async function account(op){
   const body={node:target,provider,op:op==='poll'?'status':op,model:$('#modelId').value.trim(),confirm:mutation}
   if(op==='code')body.code=input.value.trim()
   if(op==='save')body.secret=input.value.trim()
-  input.value=''
   status.textContent='Verbindung wird geprüft …'
   $('#beginLogin').hidden=true
   $('#gatewayNote').hidden=!gateway
   try{
     const d=await api('account',body)
     if(version!==loginEpoch||!key)return
+    if(op==='code'||op==='save')input.value=''
     if(d.restart){
       resetFields()
       status.textContent='Gespeichert. Die Zentrale startet neu. In Kürze den Status prüfen.'
       return
     }
     const waiting=['running','waiting'].includes(d.status)
-    const linked=d.linked||d.status==='succeeded'||state[target]?.modes?.some(m=>m.providerId===provider)
+    const linked=d.linked||d.status==='succeeded'
     const labels={running:'Anmeldung startet …',waiting:'Freigabe ausstehend',failed:'Anmeldung fehlgeschlagen',cancelled:'Anmeldung abgebrochen'}
     status.textContent=d.installed===false?'Anmeldeprogramm fehlt. Stack aktualisieren.':labels[d.status]||(linked?'Verbunden':'Anmeldung offen')
     $('#beginLogin').hidden=waiting||provider==='mistral'||d.installed===false

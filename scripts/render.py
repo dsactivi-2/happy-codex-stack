@@ -12,8 +12,9 @@ def writefile(path,name):
     return f"cat >{path} <<'HAPPY_FILE'\n"+read(name).rstrip()+"\nHAPPY_FILE\n"
 def render(prebuilt):
     script=read('scripts/service.sh')
-    script+=writefile('/opt/pair.mjs','agent/pair.mjs')+writefile('/opt/accounts.mjs','agent/accounts.mjs')+writefile('/opt/plugins.mjs','agent/plugins.mjs')+writefile('/opt/bridge.mjs','agent/bridge.mjs')+writefile('/usr/local/bin/manage','agent/manage.mjs')+writefile('/opt/start.sh','agent/start.sh')
-    script+='''chmod 755 /usr/local/bin/manage
+    script+=writefile('/opt/pair.mjs','agent/pair.mjs')+writefile('/opt/accounts.mjs','agent/accounts.mjs')+writefile('/opt/plugins.mjs','agent/plugins.mjs')+writefile('/opt/bridge.mjs','agent/bridge.mjs')+writefile('/opt/manage.mjs','agent/manage.mjs')+writefile('/opt/start.sh','agent/start.sh')
+    script+='''chmod 755 /opt/manage.mjs
+ln -sf /opt/manage.mjs /usr/local/bin/manage
 chmod 644 /opt/pair.mjs /opt/accounts.mjs /opt/plugins.mjs /opt/start.sh /opt/bridge.mjs
 chown --no-dereference node:node /home/node /workspace
 if [ "$ROLE" != runner ]; then chown node:node /bridge; fi

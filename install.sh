@@ -27,6 +27,7 @@ x-agent: &agent
   entrypoint: ["/bin/sh","-ec"]
   command:
     - |
+      #!/bin/sh
       set -eu
       if [ ! -f /opt/installed ]; then
         export HOME=/root DEBIAN_FRONTEND=noninteractive
@@ -156,10 +157,10 @@ x-agent: &agent
             if(b.op==='code'&&id==='openrouter'){
               check(flow&&flow.expires>Date.now(),'login_expired')
               const verifier=flow.verifier
-              flow=undefined
               const data=await vendor(v.base+'/auth/keys',{method:'POST',headers:{'content-type':'application/json'},
                 body:JSON.stringify({code:secret(b.code),code_verifier:verifier,code_challenge_method:'S256'})})
               key=secret(data.key)
+              flow=undefined
             }else{
               check(b.op==='save')
               key=secret(b.secret||stored[id]?.key)
@@ -170,8 +171,11 @@ x-agent: &agent
             check(result.data?.some(m=>m.id===b.model),'invalid_model')
             stored[id]={key,model:b.model}
           }
-          fs.writeFileSync(file+'.new',JSON.stringify(stored),{mode:0o600,flag:'wx'})
-          fs.renameSync(file+'.new',file)
+          const temp=file+'.'+randomBytes(12).toString('hex')
+          try{
+            fs.writeFileSync(temp,JSON.stringify(stored),{mode:0o600,flag:'wx'})
+            fs.renameSync(temp,file)
+          }finally{fs.rmSync(temp,{force:true})}
           restart()
           return {restart:true}
         }
@@ -333,7 +337,7 @@ x-agent: &agent
             if(p.type==='codex'){
               if(!m.id.startsWith(role==='hub'?'openai/':'codex-cli/'))continue
             }else if(p.type!=='claude'&&!(role==='hub'&&['openrouter','mistral'].includes(providerId)))continue
-            modes.push({providerId,modelId:m.id,effort:info.defaultEffort||info.efforts[0],serviceTier:null,permissionMode:'auto'})
+            modes.push({providerId,modelId:m.id,effort:info.defaultEffort||info.efforts?.[0]||null,serviceTier:null,permissionMode:'auto'})
           }
         }
         return modes
@@ -344,7 +348,7 @@ x-agent: &agent
         if(b.action==='plugins')return plugins(call,b)
         if(b.action==='state'){
           const [{integration},{workspaces},{runners},modes]=await Promise.all([call('integrations/happy'),call('workspaces'),call('runners'),catalog()])
-          return {status:integration.status,memory:metrics(),login:modes.some(m=>m.providerId==='codex'),modes,
+          return {status:integration.status,memory:metrics(),login:await login.handle({provider:'codex',op:'status'}).then(s=>s.linked).catch(()=>fs.existsSync(home+'/.codex/auth.json')),modes,
             runners:runners.map(({id,status,machine})=>({id,status,host:machine?.hostname,platform:machine?.platform})),
             projects:workspaces.filter(w=>w.status==='active'&&!w.botId).map(w=>({
               id:w.id,name:w.name,runner:w.compute?.runnerId,init:w.initialization?.status,
@@ -401,9 +405,9 @@ x-agent: &agent
         }).listen(sock)
       }
       HAPPY_FILE
-      cat >/usr/local/bin/manage <<'HAPPY_FILE'
+      cat >/opt/manage.mjs <<'HAPPY_FILE'
       #!/usr/bin/env node
-      import {pairing} from '/opt/pair.mjs'
+      import {pairing} from './pair.mjs'
       import http from 'node:http'
       import { readFileSync } from 'node:fs'
       import { execFileSync } from 'node:child_process'
@@ -451,6 +455,7 @@ x-agent: &agent
       }catch(e){console.error(e.message);process.exitCode=1}
       HAPPY_FILE
       cat >/opt/start.sh <<'HAPPY_FILE'
+      #!/bin/sh
       set -eu
       umask 077
       export HOME=/home/node
@@ -461,7 +466,8 @@ x-agent: &agent
       fi
       exec node /opt/bridge.mjs
       HAPPY_FILE
-      chmod 755 /usr/local/bin/manage
+      chmod 755 /opt/manage.mjs
+      ln -sf /opt/manage.mjs /usr/local/bin/manage
       chmod 644 /opt/pair.mjs /opt/accounts.mjs /opt/plugins.mjs /opt/start.sh /opt/bridge.mjs
       chown --no-dereference node:node /home/node /workspace
       if [ "$$ROLE" != runner ]; then chown node:node /bridge; fi
@@ -1373,20 +1379,20 @@ services:
           const body={node:target,provider,op:op==='poll'?'status':op,model:$$('#modelId').value.trim(),confirm:mutation}
           if(op==='code')body.code=input.value.trim()
           if(op==='save')body.secret=input.value.trim()
-          input.value=''
           status.textContent='Verbindung wird geprüft …'
           $$('#beginLogin').hidden=true
           $$('#gatewayNote').hidden=!gateway
           try{
             const d=await api('account',body)
             if(version!==loginEpoch||!key)return
+            if(op==='code'||op==='save')input.value=''
             if(d.restart){
               resetFields()
               status.textContent='Gespeichert. Die Zentrale startet neu. In Kürze den Status prüfen.'
               return
             }
             const waiting=['running','waiting'].includes(d.status)
-            const linked=d.linked||d.status==='succeeded'||state[target]?.modes?.some(m=>m.providerId===provider)
+            const linked=d.linked||d.status==='succeeded'
             const labels={running:'Anmeldung startet …',waiting:'Freigabe ausstehend',failed:'Anmeldung fehlgeschlagen',cancelled:'Anmeldung abgebrochen'}
             status.textContent=d.installed===false?'Anmeldeprogramm fehlt. Stack aktualisieren.':labels[d.status]||(linked?'Verbunden':'Anmeldung offen')
             $$('#beginLogin').hidden=waiting||provider==='mistral'||d.installed===false
@@ -1585,6 +1591,7 @@ getent ahosts "$domain" >/dev/null || fail "Kein DNS-Eintrag für $domain. Erst 
 cd /
 export DEBIAN_FRONTEND=noninteractive
 if ! docker compose version >/dev/null 2>&1 || ! command -v curl >/dev/null; then
+ # shellcheck source=/dev/null
  source /etc/os-release
  [[ $ID == debian || $ID == ubuntu ]] || fail 'Bitte Docker Engine, Compose v2 und curl vorinstallieren.'
  apt-get update

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {pairing} from '/opt/pair.mjs'
+import {pairing} from './pair.mjs'
 import http from 'node:http'
 import { readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'

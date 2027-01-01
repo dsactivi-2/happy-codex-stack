@@ -36,6 +36,7 @@ getent ahosts "$domain" >/dev/null || fail "Kein DNS-Eintrag für $domain. Erst 
 cd /
 export DEBIAN_FRONTEND=noninteractive
 if ! docker compose version >/dev/null 2>&1 || ! command -v curl >/dev/null; then
+ # shellcheck source=/dev/null
  source /etc/os-release
  [[ $ID == debian || $ID == ubuntu ]] || fail 'Bitte Docker Engine, Compose v2 und curl vorinstallieren.'
  apt-get update

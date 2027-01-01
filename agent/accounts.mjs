@@ -73,10 +73,10 @@ export function accounts({home,call,role,restart,request=fetch}){
       if(b.op==='code'&&id==='openrouter'){
         check(flow&&flow.expires>Date.now(),'login_expired')
         const verifier=flow.verifier
-        flow=undefined
         const data=await vendor(v.base+'/auth/keys',{method:'POST',headers:{'content-type':'application/json'},
           body:JSON.stringify({code:secret(b.code),code_verifier:verifier,code_challenge_method:'S256'})})
         key=secret(data.key)
+        flow=undefined
       }else{
         check(b.op==='save')
         key=secret(b.secret||stored[id]?.key)
@@ -87,8 +87,11 @@ export function accounts({home,call,role,restart,request=fetch}){
       check(result.data?.some(m=>m.id===b.model),'invalid_model')
       stored[id]={key,model:b.model}
     }
-    fs.writeFileSync(file+'.new',JSON.stringify(stored),{mode:0o600,flag:'wx'})
-    fs.renameSync(file+'.new',file)
+    const temp=file+'.'+randomBytes(12).toString('hex')
+    try{
+      fs.writeFileSync(temp,JSON.stringify(stored),{mode:0o600,flag:'wx'})
+      fs.renameSync(temp,file)
+    }finally{fs.rmSync(temp,{force:true})}
     restart()
     return {restart:true}
   }

@@ -50,9 +50,11 @@ test('Native Claude login only forwards allowed links and public fields',async()
 test('Hub validates model, uses single-use PKCE and keeps keys out of responses',async t=>{
   const home=fs.mkdtempSync(os.tmpdir()+'/happy-provider-')
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}))
-  let challenge,restarts=0
+  fs.writeFileSync(home+'/.happy-gateways.json.new','interrupted')
+  let challenge,restarts=0,offline=true
   const request=async(url,opts)=>{
     if(url.endsWith('/auth/keys')){
+      if(offline)throw Error('offline')
       const {code_verifier}=JSON.parse(opts.body)
       assert.equal(createHash('sha256').update(code_verifier).digest('base64url'),challenge)
       return Response.json({key:'secret-key'})
@@ -64,6 +66,8 @@ test('Hub validates model, uses single-use PKCE and keeps keys out of responses'
   const auth=await handle({provider:'openrouter',op:'start'})
   challenge=new URL(auth.url).searchParams.get('code_challenge')
   const b={provider:'openrouter',op:'code',code:'test-code',model:'model',confirm:true}
+  await assert.rejects(handle(b),/offline/)
+  offline=false
   assert.deepEqual(await handle(b),{restart:true})
   await assert.rejects(handle(b),/login_expired/)
   const save={...b,op:'save',provider:'mistral',secret:'secret-key'}

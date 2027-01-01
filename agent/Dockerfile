@@ -11,7 +11,8 @@ RUN npm install -g @anthropic-ai/claude-code@2.1.358 && claude --version && npm 
 ENV HOME=/home/node
 RUN install -d -o node -g node /workspace /home/node/happy /home/node/happy/config
 COPY --chown=node:node happy.toml /home/node/happy/config/
-COPY --chmod=755 manage.mjs /usr/local/bin/manage
+COPY --chmod=755 manage.mjs /opt/manage.mjs
+RUN ln -s /opt/manage.mjs /usr/local/bin/manage
 RUN install -d -m 700 -o node -g node /bridge /join-build /join-test
 COPY --chmod=644 pair.mjs accounts.mjs bridge.mjs plugins.mjs start.sh /opt/
 USER node

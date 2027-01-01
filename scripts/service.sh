@@ -1,3 +1,4 @@
+#!/bin/sh
 set -eu
 if [ ! -f /opt/installed ]; then
   export HOME=/root DEBIAN_FRONTEND=noninteractive

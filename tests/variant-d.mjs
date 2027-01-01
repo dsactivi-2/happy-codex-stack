@@ -92,3 +92,43 @@ test('Desktop contract, catalog allowlist and disabled endpoints',async()=>{
   }
   assert.equal((await plugins(team,{op:'list'})).catalog[0].installable,false)
 })
+
+test('Lost create reply is matched by request label even at capacity',async t=>{
+  const dir=fs.mkdtempSync(os.tmpdir()+'/happy-recover-')
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
+  let vm,starts=0,prompts=0
+  const api=async(url,options)=>{
+    const body=options.body&&JSON.parse(options.body)
+    if(url.endsWith('/sandboxes')){
+      starts++
+      vm={id:'bx_abcdef23',state:'idle',labels:body.labels,cost:{dollars:0}}
+      throw Error('Lost response')
+    }
+    if(url.endsWith('/prompt')){
+      prompts++
+      assert.equal(body.prompt,'Build')
+    }
+    return {ok:true,json:async()=>({sandboxes:vm?[vm]:[],promptId:'p'})}
+  }
+  const service=boatService(dir,api)
+  await service({op:'settings',key:randomUUID(),max:1,budget:5,minutes:10,environment:'dev'})
+  await assert.rejects(service({op:'create',size:'small',nonce:randomUUID(),text:'Build',confirm:true}),/unbestätigt/)
+  const recovered=boatService(dir,api)
+  await recovered.tick()
+  await recovered.tick()
+  assert.deepEqual([starts,prompts],[1,1])
+})
+
+test('Team catalog and installed plugins are separate, installation uses the Desktop API',async()=>{
+  const call=async(path,body)=>{
+    if(path==='plugins')return {plugins:[{id:'boat',version:'1'}]}
+    if(path==='plugins/available')throw Error('not_found')
+    assert.equal(path,'plugins/installations')
+    if(body)assert.deepEqual(body,{plugin:'boat'})
+    return {canManage:true,installations:[]}
+  }
+  const d=await plugins(call,{op:'list'})
+  assert.equal(d.installed.length,0)
+  assert.equal(d.catalog[0].pluginId,'boat')
+  await plugins(call,{...d.catalog[0],op:'install'})
+})

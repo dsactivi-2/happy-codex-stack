@@ -56,19 +56,20 @@ x-agent: &agent
       export async function plugins(call,b){
         const summary=({id,source,pluginId,version,name,status,installable,description})=>
           ({id,source,pluginId,version,name,status,installable,description:description?.slice(0,300)})
-        let installed,catalog,team=false,manage=true
-        try{installed=(await call('plugins')).plugins}
+        let entries,installed,catalog,team=false,manage=true
+        // GET /plugins lists installations on standalone daemons and the catalog on team servers.
+        try{entries=(await call('plugins')).plugins}
         catch(e){
           if(e.message!=='not_found')throw e
           return {supported:false,skills:(await call('skills')).skills.map(s=>s.name)}
         }
-        try{catalog=await call('plugins/available')}
+        try{catalog=await call('plugins/available');installed=entries}
         catch(e){
           if(e.message!=='not_found')throw e
           const data=await call('plugins/installations')
           team=true
           manage=data.canManage===true
-          catalog={sources:[{source:'Team',status:'online'}],plugins:installed.map(p=>({
+          catalog={sources:[{source:'Team',status:'online'}],plugins:entries.map(p=>({
             pluginId:p.id,source:'team',version:p.version,name:p.name||p.id,description:p.description,
             installable:manage&&p.kind!=='feature'
           }))}
@@ -88,6 +89,7 @@ x-agent: &agent
         const {source,pluginId,version}=b
         if(!catalog.plugins.some(p=>p.installable&&p.source===source&&p.pluginId===pluginId&&p.version===version))
           throw Error('unknown_plugin')
+        // Team API selects by plugin ID only. Source and version were checked against the live catalog.
         await call(base,team?{plugin:pluginId}:{source,pluginId,version})
         return {ok:true}
       }
@@ -400,18 +402,17 @@ services:
         // Invoked only via docker compose exec -T. SSH carries newline-delimited JSON.
         import http from 'node:http'
         import {createInterface} from 'node:readline'
-        import fs from 'node:fs'
         const socket='/tmp/desktop.sock'
         const waiting=new Map()
         let seq=0
         const lines=createInterface({input:process.stdin})
         lines.on('line',line=>{
-          const {id,data}=JSON.parse(line)
-          waiting.get(id)?.(data)
+          try{
+            const {id,data}=JSON.parse(line)
+            waiting.get(id)?.(data)
+          }catch{console.error('Ungültige Desktop-Antwort')}
         })
-        lines.on('close',()=>process.exit(0))
-        fs.rmSync(socket,{force:true})
-        http.createServer(async(req,res)=>{
+        const server=http.createServer(async(req,res)=>{
           try{
             let raw=''
             for await(const chunk of req.setEncoding('utf8'))raw+=chunk
@@ -426,7 +427,10 @@ services:
             })
             process.stdout.write(JSON.stringify({id,b})+'\n')
           }catch{res.end('{"error":"Ungültige Anfrage"}')}
-        }).listen(socket)
+        })
+        server.on('error',()=>{console.error('Desktop-Socket belegt oder nicht verfügbar');process.exit(1)})
+        lines.on('close',()=>server.close(()=>process.exit(0)))
+        server.listen(socket)
         HAPPY_FILE
         cat >boat.mjs <<'HAPPY_FILE'
         import fs from 'node:fs'
@@ -456,20 +460,20 @@ services:
             })
             const data=await res.json()
             const code=data.error?.code||data.code
-            check(res.ok&&data.ok!==false,'Boat HTTP '+res.status+(/^[a-z_]{2,64}$$/.test(code)?' · '+code:''))
+            check(res.ok&&data.ok!==false,'Boat HTTP '+res.status+(typeof code==='string'&&/^[a-z_]{2,64}$$/.test(code)?' · '+code:''))
             return data
           }
           async function list(token){
             const data=await api('?limit=200&include=cost&label=happy_stack%3D'+cfg.scope,undefined,token)
             check(Array.isArray(data.sandboxes),'Ungültige Boat-Antwort')
             const boxes=data.sandboxes.filter(s=>s.labels?.happy_stack===cfg.scope).map(s=>({
-              job:cfg.pending?.[s.id]?"Wartet auf VM":cfg.results?.[s.id],id:s.id,name:s.name,state:s.state,type:s.type,until:s.archiveAfter,
+              job:cfg.pending?.[s.id]?"Wartet auf VM":cfg.results?.[s.id],requestId:s.labels.happy_request,id:s.id,name:s.name,state:s.state,type:s.type,until:s.archiveAfter,
               snapshot:s.snapshotAvailable,usd:s.cost?.dollars,seconds:s.cost?.seconds
             }))
             return {boxes,partial:!!data.pageInfo?.hasMore}
           }
           async function provision(b,path=''){
-            const opts={type:b.size,ttlSeconds:cfg.minutes*60,labels:{happy_stack:cfg.scope},requireDiskRetention:true}
+            const opts={type:b.size,ttlSeconds:cfg.minutes*60,labels:{happy_stack:cfg.scope,happy_request:b.nonce},requireDiskRetention:true}
             if(!path){
               opts.visibility='private'
               if(cfg.environment)opts.environment=cfg.environment
@@ -479,6 +483,11 @@ services:
             const id=d.sandbox?.id||d.id
             check(/^bx_[a-z0-9]{8}$$/.test(id),'Antwort prüfen · VM wurde möglicherweise gestartet')
             return id
+          }
+          function record(job,id,queue){
+            const pending={...cfg.pending}
+            if(job.text)pending[id]={text:job.text,until:Date.now()+240000}
+            save({...cfg,queue,pending,notice:'Auftrag '+job.nonce.slice(0,8)+' auf '+id})
           }
           let busy=false
           // Mark a job before sending. A lost HTTP reply must not cause a second paid prompt.
@@ -490,6 +499,11 @@ services:
               const queue=cfg.queue||[]
               if(queue.length){
                 const [job,...rest]=queue
+                const recovered=boxes.find(vm=>vm.requestId===job.nonce)
+                if(recovered){
+                  record(job,recovered.id,rest)
+                  return
+                }
                 const complete=!partial&&boxes.every(s=>Number.isFinite(s.usd))
                 if(Date.now()>job.until){
                   save({...cfg,queue:rest,notice:'Wartezeit abgelaufen · '+job.nonce.slice(0,8)})
@@ -497,13 +511,12 @@ services:
                   boxes.filter(s=>s.state!=='archived').length<cfg.max&&!Object.keys(cfg.pending||{}).length){
                   // Reuse the original idempotency key after network failures.
                   let id
-                  try{id=await provision(job)}
+                  try{id=await provision(job,job.path)}
                   catch(e){
                     save({...cfg,notice:'VM-Start prüfen · '+job.nonce.slice(0,8)+' · '+(e instanceof BoatError?e.message:'Antwort ausstehend')})
                     throw e
                   }
-                  save({...cfg,queue:rest,notice:'Auftrag '+job.nonce.slice(0,8)+' auf '+id,
-                    pending:{...cfg.pending,[id]:{text:job.text,until:Date.now()+240000}}})
+                  record(job,id,rest)
                   return
                 }
               }
@@ -575,9 +588,22 @@ services:
                   save({...cfg,queue:[...queue,{size:b.size,text:b.text,nonce:b.nonce,until:Date.now()+3600000}]})
                   return {ok:true}
                 }
-                const id=await provision(b,op==='create'?'':path+'/fork')
-                if(b.text)save({...cfg,pending:{...cfg.pending,[id]:{text:b.text,until:Date.now()+240000}}})
-                return {id}
+                const queue=cfg.queue||[]
+                check(!queue.some(j=>j.immediate),'Start läuft noch. Bitte aktualisieren.')
+                const job={immediate:true,nonce:b.nonce,text:b.text,size:b.size,
+                  path:op==='create'?'':path+'/fork',until:Date.now()+240000}
+                save({...cfg,queue:[job,...queue]})
+                try{
+                  const id=await provision(job,job.path)
+                  record(job,id,queue)
+                  return {id}
+                }catch(e){
+                  if(e instanceof BoatError&&/^Boat HTTP 4/.test(e.message)&&!e.message.includes('409')){
+                    save({...cfg,queue})
+                    throw e
+                  }
+                  throw new BoatError('Start unbestätigt. Automatischer Abgleich läuft. Bitte aktualisieren.')
+                }
               }
               if(op==='resume'){
                 check(vm.state==='archived','VM ist nicht archiviert')
@@ -787,7 +813,7 @@ services:
           $$('dialog').close()
           $$('#qr').replaceChildren()
           $$('#timeline').replaceChildren()
-          $$('textarea').value=''
+          $$('#send textarea').value=''
           state={}
           selected=''
         }
@@ -798,7 +824,7 @@ services:
           $$('#nodes').replaceChildren(...Object.entries(names).map(([id,name])=>{
             const item=state[id],mem=item.memory
             const count=item.projects?.reduce((sum,p)=>sum+p.sessions.length,0)
-            const b=button('',()=>{if(id!==node){node=id;selected='';$$('textarea').value='';draw()}},node===id?'active':'')
+            const b=button('',()=>{if(id!==node){node=id;selected='';$$('#send textarea').value='';draw()}},node===id?'active':'')
             const top=el('div','','row')
             top.append(el('strong',name),badge(!item.error))
             b.append(top,el('small',item.error?'Keine Verbindung':count+' Sitzungen · '+(item.status==='connected'?'Gekoppelt':'Nicht gekoppelt')),
@@ -825,7 +851,7 @@ services:
             box.append(top,el('small',(p.runner||'Lokal')+' · '+(p.init==='ready'?'Bereit':p.init)))
             for(const a of p.sessions){
               if(a.id===selected)current=a
-              const b=button(a.title||'Neue Sitzung',()=>{if(selected!==a.id){selected=a.id;$$('textarea').value='';draw()}},'thread'+(selected===a.id?' active':''))
+              const b=button(a.title||'Neue Sitzung',()=>{if(selected!==a.id){selected=a.id;$$('#send textarea').value='';draw()}},'thread'+(selected===a.id?' active':''))
               b.append(el('small',a.status))
               box.append(b)
             }
@@ -901,15 +927,15 @@ services:
         })
         submit('session',async()=>{
           selected=(await api('new',{id:workspace,title:$$('#name').value})).id
-          $$('#name').value=$$('textarea').value=''
+          $$('#name').value=$$('#send textarea').value=''
           $$('dialog').close()
           await refresh()
         })
         submit('send',async()=>{
           const [model,provider]=JSON.parse($$('#models').value)
-          const id=selected,text=$$('textarea').value
+          const id=selected,text=$$('#send textarea').value
           await api('send',{id,model,provider,text})
-          if(id===selected&&text===$$('textarea').value)$$('textarea').value=''
+          if(id===selected&&text===$$('#send textarea').value)$$('#send textarea').value=''
           await refresh()
         })
         $$('#stop').onclick=async()=>{

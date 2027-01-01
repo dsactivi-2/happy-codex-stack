@@ -37,7 +37,7 @@ jobs:
       - name: Python-Manifeste und npm-Pakete aus den Dockerfiles prüfen
         run: |
           python3 -m pip install pip-audit==2.10.1
-          # The current renderer uses only the Python standard library.
+          test -s requirements-ci.txt
           while IFS= read -r f; do
             pip-audit --no-deps --disable-pip -r "$f"
           done < <(git ls-files '*requirements*.txt')
@@ -57,7 +57,7 @@ jobs:
         with:
           node-version: 24
       - run: |
-          python3 -m pip install ruff==0.17.8
+          python3 -m pip install -r requirements-ci.txt
           ruff check scripts
           shellcheck -S warning install.sh publish.sh tests/check.sh
           shellcheck -S warning -s sh agent/start.sh scripts/service.sh
@@ -70,5 +70,5 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          python3 -m pip install ruff==0.17.8
+          python3 -m pip install -r requirements-ci.txt
           ruff check --select S scripts

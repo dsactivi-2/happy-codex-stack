@@ -25,20 +25,20 @@ export function boatService(root,request=fetch){
     })
     const data=await res.json()
     const code=data.error?.code||data.code
-    check(res.ok&&data.ok!==false,'Boat HTTP '+res.status+(/^[a-z_]{2,64}$/.test(code)?' · '+code:''))
+    check(res.ok&&data.ok!==false,'Boat HTTP '+res.status+(typeof code==='string'&&/^[a-z_]{2,64}$/.test(code)?' · '+code:''))
     return data
   }
   async function list(token){
     const data=await api('?limit=200&include=cost&label=happy_stack%3D'+cfg.scope,undefined,token)
     check(Array.isArray(data.sandboxes),'Ungültige Boat-Antwort')
     const boxes=data.sandboxes.filter(s=>s.labels?.happy_stack===cfg.scope).map(s=>({
-      job:cfg.pending?.[s.id]?"Wartet auf VM":cfg.results?.[s.id],id:s.id,name:s.name,state:s.state,type:s.type,until:s.archiveAfter,
+      job:cfg.pending?.[s.id]?"Wartet auf VM":cfg.results?.[s.id],requestId:s.labels.happy_request,id:s.id,name:s.name,state:s.state,type:s.type,until:s.archiveAfter,
       snapshot:s.snapshotAvailable,usd:s.cost?.dollars,seconds:s.cost?.seconds
     }))
     return {boxes,partial:!!data.pageInfo?.hasMore}
   }
   async function provision(b,path=''){
-    const opts={type:b.size,ttlSeconds:cfg.minutes*60,labels:{happy_stack:cfg.scope},requireDiskRetention:true}
+    const opts={type:b.size,ttlSeconds:cfg.minutes*60,labels:{happy_stack:cfg.scope,happy_request:b.nonce},requireDiskRetention:true}
     if(!path){
       opts.visibility='private'
       if(cfg.environment)opts.environment=cfg.environment
@@ -48,6 +48,11 @@ export function boatService(root,request=fetch){
     const id=d.sandbox?.id||d.id
     check(/^bx_[a-z0-9]{8}$/.test(id),'Antwort prüfen · VM wurde möglicherweise gestartet')
     return id
+  }
+  function record(job,id,queue){
+    const pending={...cfg.pending}
+    if(job.text)pending[id]={text:job.text,until:Date.now()+240000}
+    save({...cfg,queue,pending,notice:'Auftrag '+job.nonce.slice(0,8)+' auf '+id})
   }
   let busy=false
   // Mark a job before sending. A lost HTTP reply must not cause a second paid prompt.
@@ -59,6 +64,11 @@ export function boatService(root,request=fetch){
       const queue=cfg.queue||[]
       if(queue.length){
         const [job,...rest]=queue
+        const recovered=boxes.find(vm=>vm.requestId===job.nonce)
+        if(recovered){
+          record(job,recovered.id,rest)
+          return
+        }
         const complete=!partial&&boxes.every(s=>Number.isFinite(s.usd))
         if(Date.now()>job.until){
           save({...cfg,queue:rest,notice:'Wartezeit abgelaufen · '+job.nonce.slice(0,8)})
@@ -66,13 +76,12 @@ export function boatService(root,request=fetch){
           boxes.filter(s=>s.state!=='archived').length<cfg.max&&!Object.keys(cfg.pending||{}).length){
           // Reuse the original idempotency key after network failures.
           let id
-          try{id=await provision(job)}
+          try{id=await provision(job,job.path)}
           catch(e){
             save({...cfg,notice:'VM-Start prüfen · '+job.nonce.slice(0,8)+' · '+(e instanceof BoatError?e.message:'Antwort ausstehend')})
             throw e
           }
-          save({...cfg,queue:rest,notice:'Auftrag '+job.nonce.slice(0,8)+' auf '+id,
-            pending:{...cfg.pending,[id]:{text:job.text,until:Date.now()+240000}}})
+          record(job,id,rest)
           return
         }
       }
@@ -144,9 +153,22 @@ export function boatService(root,request=fetch){
           save({...cfg,queue:[...queue,{size:b.size,text:b.text,nonce:b.nonce,until:Date.now()+3600000}]})
           return {ok:true}
         }
-        const id=await provision(b,op==='create'?'':path+'/fork')
-        if(b.text)save({...cfg,pending:{...cfg.pending,[id]:{text:b.text,until:Date.now()+240000}}})
-        return {id}
+        const queue=cfg.queue||[]
+        check(!queue.some(j=>j.immediate),'Start läuft noch. Bitte aktualisieren.')
+        const job={immediate:true,nonce:b.nonce,text:b.text,size:b.size,
+          path:op==='create'?'':path+'/fork',until:Date.now()+240000}
+        save({...cfg,queue:[job,...queue]})
+        try{
+          const id=await provision(job,job.path)
+          record(job,id,queue)
+          return {id}
+        }catch(e){
+          if(e instanceof BoatError&&/^Boat HTTP 4/.test(e.message)&&!e.message.includes('409')){
+            save({...cfg,queue})
+            throw e
+          }
+          throw new BoatError('Start unbestätigt. Automatischer Abgleich läuft. Bitte aktualisieren.')
+        }
       }
       if(op==='resume'){
         check(vm.state==='archived','VM ist nicht archiviert')

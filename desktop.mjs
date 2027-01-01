@@ -37,11 +37,14 @@ const ssh=spawn('ssh',['-T',host,process.argv.includes('--sudo')?'sudo -n /opt/h
 ssh.on('exit',code=>process.exit(code??1))
 console.log(manage?'Plugin-Änderungen erlaubt':'Nur Lesezugriff','· Strg+C zum Trennen')
 for await(const line of createInterface({input:ssh.stdout})){
-  const {id,b}=JSON.parse(line)
-  let data
+  let id,data
   try{
+    const packet=JSON.parse(line)
+    if(!Number.isSafeInteger(packet?.id)||!packet.b)continue
+    id=packet.id
+    const b=packet.b
     if(!manage&&b.op!=='list')data={error:'Desktop ist im Lesemodus'}
     else data=await plugins(call,b)
-  }catch{data={error:'Desktop-Anfrage abgelehnt'}}
+  }catch{if(id===undefined)continue;data={error:'Desktop-Anfrage abgelehnt'}}
   ssh.stdin.write(JSON.stringify({id,data})+'\n')
 }

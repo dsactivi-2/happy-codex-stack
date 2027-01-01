@@ -30,7 +30,7 @@ function logout(){
   $('dialog').close()
   $('#qr').replaceChildren()
   $('#timeline').replaceChildren()
-  $('textarea').value=''
+  $('#send textarea').value=''
   state={}
   selected=''
 }
@@ -41,7 +41,7 @@ function draw(){
   $('#nodes').replaceChildren(...Object.entries(names).map(([id,name])=>{
     const item=state[id],mem=item.memory
     const count=item.projects?.reduce((sum,p)=>sum+p.sessions.length,0)
-    const b=button('',()=>{if(id!==node){node=id;selected='';$('textarea').value='';draw()}},node===id?'active':'')
+    const b=button('',()=>{if(id!==node){node=id;selected='';$('#send textarea').value='';draw()}},node===id?'active':'')
     const top=el('div','','row')
     top.append(el('strong',name),badge(!item.error))
     b.append(top,el('small',item.error?'Keine Verbindung':count+' Sitzungen · '+(item.status==='connected'?'Gekoppelt':'Nicht gekoppelt')),
@@ -68,7 +68,7 @@ function draw(){
     box.append(top,el('small',(p.runner||'Lokal')+' · '+(p.init==='ready'?'Bereit':p.init)))
     for(const a of p.sessions){
       if(a.id===selected)current=a
-      const b=button(a.title||'Neue Sitzung',()=>{if(selected!==a.id){selected=a.id;$('textarea').value='';draw()}},'thread'+(selected===a.id?' active':''))
+      const b=button(a.title||'Neue Sitzung',()=>{if(selected!==a.id){selected=a.id;$('#send textarea').value='';draw()}},'thread'+(selected===a.id?' active':''))
       b.append(el('small',a.status))
       box.append(b)
     }
@@ -144,15 +144,15 @@ submit('project',async()=>{
 })
 submit('session',async()=>{
   selected=(await api('new',{id:workspace,title:$('#name').value})).id
-  $('#name').value=$('textarea').value=''
+  $('#name').value=$('#send textarea').value=''
   $('dialog').close()
   await refresh()
 })
 submit('send',async()=>{
   const [model,provider]=JSON.parse($('#models').value)
-  const id=selected,text=$('textarea').value
+  const id=selected,text=$('#send textarea').value
   await api('send',{id,model,provider,text})
-  if(id===selected&&text===$('textarea').value)$('textarea').value=''
+  if(id===selected&&text===$('#send textarea').value)$('#send textarea').value=''
   await refresh()
 })
 $('#stop').onclick=async()=>{

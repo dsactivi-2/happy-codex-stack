@@ -3,19 +3,20 @@
 export async function plugins(call,b){
   const summary=({id,source,pluginId,version,name,status,installable,description})=>
     ({id,source,pluginId,version,name,status,installable,description:description?.slice(0,300)})
-  let installed,catalog,team=false,manage=true
-  try{installed=(await call('plugins')).plugins}
+  let entries,installed,catalog,team=false,manage=true
+  // GET /plugins lists installations on standalone daemons and the catalog on team servers.
+  try{entries=(await call('plugins')).plugins}
   catch(e){
     if(e.message!=='not_found')throw e
     return {supported:false,skills:(await call('skills')).skills.map(s=>s.name)}
   }
-  try{catalog=await call('plugins/available')}
+  try{catalog=await call('plugins/available');installed=entries}
   catch(e){
     if(e.message!=='not_found')throw e
     const data=await call('plugins/installations')
     team=true
     manage=data.canManage===true
-    catalog={sources:[{source:'Team',status:'online'}],plugins:installed.map(p=>({
+    catalog={sources:[{source:'Team',status:'online'}],plugins:entries.map(p=>({
       pluginId:p.id,source:'team',version:p.version,name:p.name||p.id,description:p.description,
       installable:manage&&p.kind!=='feature'
     }))}
@@ -35,6 +36,7 @@ export async function plugins(call,b){
   const {source,pluginId,version}=b
   if(!catalog.plugins.some(p=>p.installable&&p.source===source&&p.pluginId===pluginId&&p.version===version))
     throw Error('unknown_plugin')
+  // Team API selects by plugin ID only. Source and version were checked against the live catalog.
   await call(base,team?{plugin:pluginId}:{source,pluginId,version})
   return {ok:true}
 }

@@ -1,18 +1,17 @@
 // Invoked only via docker compose exec -T. SSH carries newline-delimited JSON.
 import http from 'node:http'
 import {createInterface} from 'node:readline'
-import fs from 'node:fs'
 const socket='/tmp/desktop.sock'
 const waiting=new Map()
 let seq=0
 const lines=createInterface({input:process.stdin})
 lines.on('line',line=>{
-  const {id,data}=JSON.parse(line)
-  waiting.get(id)?.(data)
+  try{
+    const {id,data}=JSON.parse(line)
+    waiting.get(id)?.(data)
+  }catch{console.error('Ungültige Desktop-Antwort')}
 })
-lines.on('close',()=>process.exit(0))
-fs.rmSync(socket,{force:true})
-http.createServer(async(req,res)=>{
+const server=http.createServer(async(req,res)=>{
   try{
     let raw=''
     for await(const chunk of req.setEncoding('utf8'))raw+=chunk
@@ -27,4 +26,7 @@ http.createServer(async(req,res)=>{
     })
     process.stdout.write(JSON.stringify({id,b})+'\n')
   }catch{res.end('{"error":"Ungültige Anfrage"}')}
-}).listen(socket)
+})
+server.on('error',()=>{console.error('Desktop-Socket belegt oder nicht verfügbar');process.exit(1)})
+lines.on('close',()=>server.close(()=>process.exit(0)))
+server.listen(socket)

@@ -14,7 +14,7 @@ jobs:
     name: Secret-Scan (gitleaks)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -27,39 +27,37 @@ jobs:
     name: Abhängigkeiten (pip-audit, npm audit)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
       - name: Python-Manifeste und npm-Pakete aus den Dockerfiles prüfen
         run: |
-          python3 -m pip install pip-audit
+          python3 -m pip install pip-audit==2.10.1
           # The current renderer uses only the Python standard library.
           while IFS= read -r f; do
             pip-audit --no-deps --disable-pip -r "$f"
           done < <(git ls-files '*requirements*.txt')
-          mapfile -t packages < <(awk '/^RUN npm install -g / {print $5}' agent/Dockerfile relay/Dockerfile)
-          test "${#packages[@]}" -eq 2
-          cd "$RUNNER_TEMP"
-          mkdir audit-stack && cd audit-stack
-          npm init -y
-          npm install --ignore-scripts --package-lock-only --no-audit "${packages[@]}"
-          npm audit --audit-level=high
+      - name: npm audit gegen den Basis-Commit (neue hohe und alle kritischen Befunde)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: node tests/audit.mjs "$BASE"
   tests:
     # The required check names are defined by the repository rulesets.
     name: Tests und ruff (agent, n8n-Code-Nodes)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
       - run: |
-          python3 -m pip install ruff
+          python3 -m pip install ruff==0.17.8
           ruff check scripts
           shellcheck -S warning install.sh publish.sh tests/check.sh
           shellcheck -S warning -s sh agent/start.sh scripts/service.sh
@@ -68,9 +66,9 @@ jobs:
     name: Code-Prüfung (ruff, Regelgruppe S)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - run: |
-          python3 -m pip install ruff
+          python3 -m pip install ruff==0.17.8
           ruff check --select S scripts

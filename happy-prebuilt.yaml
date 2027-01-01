@@ -32,7 +32,7 @@ services:
     entrypoint: ["/bin/sh","-ec"]
     command:
       - |
-        cat >/tmp/Caddyfile <<'HAPPY_FILE'
+        cat >/etc/caddy/Caddyfile <<'HAPPY_FILE'
         {$$HAPPY_DOMAIN} {
             encode gzip
             redir /control /control/ 308
@@ -44,7 +44,7 @@ services:
             }
         }
         HAPPY_FILE
-        exec caddy run --config /tmp/Caddyfile --adapter caddyfile
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     networks: [proxy]
     environment:
       HAPPY_DOMAIN: "${HAPPY_DOMAIN:?HAPPY_DOMAIN fehlt}"

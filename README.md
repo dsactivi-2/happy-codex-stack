@@ -133,3 +133,9 @@ garm-cli controller show
 ## Entwicklung
 
 Quellen in agent, dashboard und scripts bearbeiten. Mit `python3 scripts/render.py` die beiden Stack-Dateien und install.sh neu erzeugen. `bash tests/check.sh` prüft mit Node.js, Python 3, curl und Docker Compose die Generierung, Syntax, Domain-Validierung und Zugriffskontrolle. Ein Live-Test mit eigener Domain und OpenAI-Konto bleibt separat erforderlich.
+
+### Prüfungen auf GitHub
+
+Der Workflow in .github/workflows/stack.yml startet für Pull Requests nach main und bei Änderungen auf main. Er prüft den Stack mit ShellCheck, Ruff, Gitleaks und den lokalen Tests. Die Jobnamen folgen den Repository-Regeln. Python-Anforderungen werden bei vorhandenen requirements-Dateien geprüft. Der Renderer verwendet nur die Standardbibliothek.
+
+Der npm-Audit löst die beiden global installierten Tools aus den Dockerfiles sowohl für den Basis-Commit als auch für den neuen Stand auf. Er protokolliert bestehende Befunde und blockiert neue hohe sowie sämtliche kritischen Befunde. Der manuelle Lauf ohne Basis prüft den gesamten Stand. Für den lokalen Vergleich nach git fetch origin gilt `node tests/audit.mjs "$(git rev-parse origin/main)"`. Da der Installer globale Pakete ohne Lockfile installiert, können die aufgelösten Unterabhängigkeiten später abweichen.

@@ -1,7 +1,8 @@
 """Generate a self-contained Portainer file and standalone Bash installer."""
-from pathlib import Path
 import os
 import textwrap
+from pathlib import Path
+
 os.chdir(Path(__file__).resolve().parents[1])
 def read(p):
     return Path(p).read_text()
@@ -63,7 +64,7 @@ services:
     entrypoint: ["/bin/sh","-ec"]
     command:
       - |
-'''+block(writefile('/tmp/Caddyfile','scripts/Caddyfile')+'exec caddy run --config /tmp/Caddyfile --adapter caddyfile',8)+'''    networks: [proxy]
+'''+block(writefile('/etc/caddy/Caddyfile','scripts/Caddyfile')+'exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile',8)+'''    networks: [proxy]
     environment:
       HAPPY_DOMAIN: "${HAPPY_DOMAIN:?HAPPY_DOMAIN fehlt}"
       NO_PROXY: happy,dashboard,localhost,127.0.0.1

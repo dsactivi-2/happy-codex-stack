@@ -1,0 +1,4 @@
+[settings]
+happy_integration = true
+
+[harnesses.codex_cli]

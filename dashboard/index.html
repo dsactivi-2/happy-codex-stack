@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Happy · Leitstand</title><link rel="stylesheet" href="style.css">
+<header><b><i>✳</i> Happy <small> / Leitstand</small></b><nav><a href="/" target="_blank" rel="noopener">Happy Web ↗</a><button id="logout" hidden>Abmelden</button></nav></header>
+<main>
+<form id="auth" class="box"><span class="label">ADMINISTRATION</span><h1>Anmelden</h1><p>Auf dem Server mit <code>sudo /opt/happy-codex/happy key</code> anzeigen.</p><input id="key" required type="password" autocomplete="current-password" placeholder="Zugangsschlüssel" aria-label="Zugangsschlüssel"><button class="primary">Anmelden →</button><p id="loginerror" role="alert"></p></form>
+<section id="desk" hidden>
+<div class="row"><h1>Übersicht</h1><button id="refresh">↻ Aktualisieren</button></div>
+<div id="nodes"></div>
+<div class="row"><h2>Compute-Runner</h2><small id="time"></small></div><div id="runners"></div>
+<div class="row"><h2 id="title"></h2><button id="pair">Handy koppeln</button></div>
+<div class="split">
+<aside class="box"><div class="row"><strong>Projekte</strong><button id="add">+ Projekt</button></div><div id="projects"></div></aside>
+<article class="box"><div class="row"><strong id="thread">Sitzung</strong><button id="stop" hidden>Stoppen</button></div>
+<div id="timeline"></div>
+<form id="send" hidden><textarea required maxlength="12000" placeholder="Nachricht an den Agenten …" aria-label="Nachricht"></textarea><div class="row"><select id="models" aria-label="Modell"></select><button class="primary">Senden →</button></div></form>
+<p id="notice"></p></article></div>
+</section></main>
+<dialog><div class="row"><strong id="heading"></strong><button id="close" aria-label="Schließen">✕</button></div>
+<form id="project"><label>GitHub-Repository (optional)<input id="repo" placeholder="owner/repository" maxlength="140"></label><p>Leer lassen, um /workspace zu öffnen. Private Repos benötigen Git-Zugriff auf dem Ziel.</p><select id="runner" aria-label="Ausführungsort"></select><button class="primary">Projekt öffnen</button></form>
+<form id="session"><label>Titel der Sitzung<input id="name" required maxlength="100"></label><button class="primary">Sitzung anlegen</button></form>
+<div id="qr"></div><p id="modalError" role="alert"></p></dialog><div id="toast" role="alert" hidden></div>
+<script src="app.js"></script>
+</html>

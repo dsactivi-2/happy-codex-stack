@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+fail() { echo "$*" >&2; exit 1; }
+base=/opt/happy-codex
+domain=
+check=0
+portainer=1
+for arg in "$@"; do
+ case "$arg" in
+  --check) check=1;;
+  --no-portainer) portainer=0;;
+  --help) echo "sudo bash install.sh [happy.example.org] [--no-portainer] [--check]"; exit 0;;
+  *) [[ -z $domain ]] || fail "Nur eine Domain angeben."; domain=$arg;;
+ esac
+done
+if [[ -z $domain && -r $base/.env ]]; then domain=$(sed -n 's/^HAPPY_DOMAIN=//p' "$base/.env"); fi
+if [[ -z $domain ]]; then read -rp 'Domain ohne https:// (z. B. happy.example.org): ' domain; fi
+domain=${domain,,}
+[[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || fail 'Ungültige Domain. Nur den DNS-Namen eingeben.'
+export HAPPY_DOMAIN=$domain
+write_stack() {
+cat <<'STACK_YAML'
+@@STACK@@STACK_YAML
+}
+if ((check)); then
+ write_stack | docker compose -p happy-codex -f - config -q
+ echo "Konfiguration für https://$domain gültig."
+ exit 0
+fi
+((EUID==0)) || fail 'Bitte mit sudo bash install.sh starten.'
+[[ $(uname -m) =~ ^(x86_64|aarch64)$ ]] || fail 'Erfordert Linux amd64 oder arm64.'
+[[ -z ${DOCKER_HOST:-} && -z ${DOCKER_CONTEXT:-} ]] || fail 'Nur lokale Docker-Installation unterstützt.'
+export DOCKER_HOST=unix:///var/run/docker.sock
+getent ahosts "$domain" >/dev/null || fail "Kein DNS-Eintrag für $domain. Erst A bzw. AAAA setzen."
+cd /
+export DEBIAN_FRONTEND=noninteractive
+if ! docker compose version >/dev/null 2>&1 || ! command -v curl >/dev/null; then
+ source /etc/os-release
+ [[ $ID == debian || $ID == ubuntu ]] || fail 'Bitte Docker Engine, Compose v2 und curl vorinstallieren.'
+ apt-get update
+ apt-get install -y ca-certificates curl
+ if ! docker compose version >/dev/null 2>&1; then
+  if command -v docker >/dev/null; then
+   if apt-cache show docker-compose-plugin >/dev/null 2>&1; then apt-get install -y docker-compose-plugin
+   elif apt-cache show docker-compose-v2 >/dev/null 2>&1; then apt-get install -y docker-compose-v2
+   else fail 'Bestehende Docker-Installation erkannt. Passendes Compose-Plugin ergänzen.'; fi
+  else
+   install -d -m 0755 /etc/apt/keyrings
+   repo="https://download.docker.com/linux/$ID"
+   curl -fsSL "$repo/gpg" -o /etc/apt/keyrings/happy-docker.asc
+   chmod 0644 /etc/apt/keyrings/happy-docker.asc
+   list=/etc/apt/sources.list.d/happy-docker.list
+   echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/happy-docker.asc] $repo $VERSION_CODENAME stable" > "$list"
+   chmod 0644 "$list"
+   apt-get update
+   apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  fi
+ fi
+fi
+docker info >/dev/null 2>&1 || systemctl enable --now docker
+docker info >/dev/null
+if [[ ! -e $base/compose.yaml ]]; then
+ [[ -z $(docker ps -aq --filter label=com.docker.compose.project=happy-codex) ]] || fail 'Projekt happy-codex existiert bereits. Keine Übernahme.'
+ if command -v ss >/dev/null && [[ -n $(ss -H -ltn '( sport = :80 or sport = :443 )') ]]; then fail 'TCP 80 oder 443 bereits belegt. Bestehenden Proxy prüfen.'; fi
+fi
+install -d -m 700 "$base"
+cd "$base"
+write_stack > compose.new
+docker compose -p happy-codex -f compose.new config -q
+mv compose.new compose.yaml
+printf 'HAPPY_DOMAIN=%s\n' "$domain" >.env
+cat >happy <<'CONTROL'
+#!/usr/bin/env bash
+set -eu
+cd /opt/happy-codex
+dc() { docker compose -p happy-codex -f compose.yaml "$@"; }
+case ${1:-status} in
+ status) dc ps;;
+ key) dc exec -T dashboard cat /home/node/admin.key; echo;;
+ runner-shell) case ${2:-} in build|test) dc exec -u node -w /workspace "runner-$2" bash;; *) exit 1;; esac;;
+ logs) dc logs --tail 60 "${2:-caddy}";;
+ login|pair|shell)
+  case ${2:-} in hub) service=hub;; 1|2|3) service=codex$2;; *) echo 'hub oder Agent 1, 2 oder 3 wählen'; exit 1;; esac
+  case $1 in
+   login) dc exec -u node -w /workspace "$service" codex login --device-auth
+          dc restart "$service"
+          dc up -d --wait --wait-timeout 180 --no-deps "$service"
+          dc exec -u node "$service" manage pair;;
+   pair) dc exec -u node "$service" manage pair;;
+   shell) dc exec -u node -w /workspace "$service" bash;;
+  esac;;
+ *) echo 'status | key | runner-shell build/test | logs DIENST | login N | pair N | shell N'; exit 1;;
+esac
+CONTROL
+chmod 700 happy
+docker compose -p happy-codex up -d --wait --wait-timeout 1500 || { ./happy status; fail 'Start prüfen mit sudo /opt/happy-codex/happy logs happy'; }
+connected=0
+for i in {1..24}; do
+ if docker compose -p happy-codex exec -T dashboard node -e '
+  const http=require("node:http")
+  const req=http.request({socketPath:"/links/hub/api.sock",method:"POST"},res=>{
+    let raw=""
+    res.on("data",c=>raw+=c)
+    res.on("end",()=>{
+      const runners=JSON.parse(raw).runners||[]
+      process.exit(["build","test"].every(id=>runners.some(r=>r.id===id&&r.status==="connected"))?0:1)
+    })
+  })
+  req.setTimeout(15000,()=>req.destroy()).on("error",()=>process.exit(1)).end(JSON.stringify({action:"state"}))
+ '; then connected=1; break; fi
+ sleep 3
+done
+((connected)) || fail 'Runner-Verbindung prüfen mit sudo /opt/happy-codex/happy logs hub'
+ready=0
+for i in {1..30}; do
+ if curl --noproxy '*' --resolve "$domain:443:127.0.0.1" --max-time 5 -fsS "https://$domain/" 2>/dev/null | grep -F "https://$domain" >/dev/null; then ready=1; break; fi
+ sleep 4
+done
+if ((portainer)); then
+ existing=$(docker ps -a --format '{{.Image}}' | grep -E 'portainer/portainer(-ce|-ee)?(:|@|$)' || true)
+ if [[ -z $existing ]]; then
+  docker run -d --name happy-portainer --restart unless-stopped -p 127.0.0.1:9443:9443 \
+   -v /var/run/docker.sock:/var/run/docker.sock -v happy_portainer_data:/data portainer/portainer-ce:lts
+  echo 'Portainer jetzt per SSH-Tunnel öffnen und Admin einrichten (siehe README).'
+ else echo 'Vorhandene Portainer-Installation bleibt unverändert.'; fi
+fi
+((ready)) || fail 'HTTPS noch nicht bestätigt. DNS, Firewall und sudo /opt/happy-codex/happy logs caddy prüfen.'
+curl --noproxy '*' --resolve "$domain:443:127.0.0.1" --max-time 10 -fsS "https://$domain/control/" | grep -F 'Leitstand' >/dev/null || fail 'Dashboard nicht erreichbar.'
+echo "Dashboard https://$domain/control/ · Happy Web https://$domain/"
+echo 'Admin-Schlüssel nur im privaten Terminal mit sudo /opt/happy-codex/happy key anzeigen.'
+echo 'In der App dieselbe Serveradresse setzen. Dann sudo /opt/happy-codex/happy login 1 ausführen und für 2, 3 und hub wiederholen.'

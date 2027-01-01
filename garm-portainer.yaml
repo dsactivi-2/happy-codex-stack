@@ -1,0 +1,106 @@
+services:
+  setup:
+    image: alpine:3.22
+    network_mode: none
+    restart: "no"
+    volumes: [state:/state]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        set -eu
+        umask 077
+        cd /state
+        if [ ! -e config.toml ]; then
+          test ! -e garm.db
+          jwt=$$(od -An -N48 -tx1 /dev/urandom | tr -d ' \n')
+          db=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+          test "$${#db}" = 32 && test "$${#jwt}" = 96 || exit 1
+          cat > config.tmp <<EOF
+        [default]
+        enable_webhook_management = true
+
+        [logging]
+        enable_log_streamer = true
+        log_format = "text"
+        log_level = "info"
+        log_source = false
+
+        [metrics]
+        enable = true
+        disable_auth = false
+
+        [jwt_auth]
+        secret = "$$jwt"
+        time_to_live = "24h"
+
+        [apiserver]
+          bind = "0.0.0.0"
+          port = 80
+          use_tls = false
+          [apiserver.webui]
+            enable = true
+
+        [database]
+          backend = "sqlite3"
+          passphrase = "$$db"
+          [database.sqlite3]
+            db_file = "/etc/garm/garm.db"
+
+        [[provider]]
+          name = "lxd_local"
+          provider_type = "external"
+          description = "Local LXD installation"
+          [provider.external]
+            provider_executable = "/opt/garm/providers.d/garm-provider-lxd"
+            config_file = "/etc/garm/garm-provider-lxd.toml"
+        EOF
+          mv config.tmp config.toml
+        fi
+        if [ ! -e garm-provider-lxd.toml ]; then
+          cat > garm-provider-lxd.toml <<'EOF'
+        unix_socket_path = "/var/snap/lxd/common/lxd/unix.socket"
+        include_default_profile = false
+        instance_type = "container"
+        secure_boot = false
+        project_name = "default"
+        url = ""
+        client_certificate = ""
+        client_key = ""
+        tls_server_certificate = ""
+
+        [image_remotes]
+          [image_remotes.ubuntu]
+          addr = "https://cloud-images.ubuntu.com/releases"
+          public = true
+          protocol = "simplestreams"
+          skip_verify = false
+          [image_remotes.ubuntu_daily]
+          addr = "https://cloud-images.ubuntu.com/daily"
+          public = true
+          protocol = "simplestreams"
+          skip_verify = false
+          [image_remotes.images]
+          addr = "https://images.lxd.canonical.com"
+          public = true
+          protocol = "simplestreams"
+          skip_verify = false
+        EOF
+        fi
+  garm:
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    image: ghcr.io/cloudbase/garm:v0.2.2
+    restart: unless-stopped
+    ports: ["127.0.0.1:8088:80"]
+    volumes:
+      - state:/etc/garm
+      - cli:/root
+      - type: bind
+        source: /var/snap/lxd/common/lxd/unix.socket
+        target: /var/snap/lxd/common/lxd/unix.socket
+        bind:
+          create_host_path: false
+volumes:
+  cli: {}
+  state: {}

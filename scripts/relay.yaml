@@ -1,0 +1,44 @@
+  happy:
+    image: node:24-bookworm-slim
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        set -eu
+        if [ ! -f /opt/installed ]; then
+          export HOME=/root DEBIAN_FRONTEND=noninteractive
+        apt-get update; apt-get install -y --no-install-recommends ca-certificates util-linux openssl ffmpeg; rm -rf /var/lib/apt/lists/*
+        npm install -g happy-server-self-host@1.1.11; npm cache clean --force
+          touch /opt/installed
+        fi
+        chown --no-dereference node:node /data
+        export HOME=/home/node
+        exec setpriv --reuid=node --regid=node --clear-groups sh -ec '
+        umask 077
+        if [ ! -e /data/master.key ]; then
+          test ! -d /data/pglite
+          openssl rand -hex 32 > /data/master.key
+        fi
+        test -s /data/master.key
+        export HANDY_MASTER_SECRET=$$(cat /data/master.key)
+        happy-server migrate
+        exec happy-server serve'
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
+    security_opt: ["no-new-privileges:true"]
+    networks: [net1, net2, net3, hubnet, proxy]
+    volumes: [relaydata:/data]
+    environment:
+      PORT: "3005"
+      HOST: 0.0.0.0
+      DATA_DIR: /data
+      PGLITE_DIR: /data/pglite
+      HAPPY_INJECT_HTML_CONFIG: '{"serverUrl":"https://${HAPPY_DOMAIN:?HAPPY_DOMAIN fehlt}","disableAnalytics":true}'
+    healthcheck:
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:3005/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 15m
+    logging:
+      driver: local

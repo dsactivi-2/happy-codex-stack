@@ -1,0 +1,10 @@
+{$HAPPY_DOMAIN} {
+    encode gzip
+    redir /control /control/ 308
+    handle /control/* {
+        reverse_proxy dashboard:8080
+    }
+    handle {
+        reverse_proxy happy:3005
+    }
+}

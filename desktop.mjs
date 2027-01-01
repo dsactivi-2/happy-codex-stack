@@ -10,6 +10,7 @@ if(!host||!/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/.test(host))throw Error('node desktop
 const dir=homedir()+'/.happy/agent/'
 const socketPath=dir+'server.sock'
 const manage=process.argv.includes('--manage')
+let uncertainWrite=false
 function call(path,body,method=body?'POST':'GET'){
   return new Promise((resolve,reject)=>{
     const req=http.request({socketPath,path:'/v0/'+path,method,headers:{
@@ -27,7 +28,12 @@ function call(path,body,method=body?'POST':'GET'){
           }catch(e){reject(e)}
         })
       })
-    req.setTimeout(12000,()=>req.destroy()).on('error',reject).end(JSON.stringify(body))
+    req.setTimeout(12000,()=>req.destroy(Error('timeout'))).on('error',reject).end(JSON.stringify(body))
+  }).catch(error=>{
+    // A lost mutation response cannot establish whether the daemon committed.
+    // Keep reads available for reconciliation, but never retry in this session.
+    if(method!=='GET')uncertainWrite=true
+    throw error
   })
 }
 const info=await plugins(call,{op:'list'})
@@ -47,6 +53,7 @@ async function handle(line){
     const b=packet.b
     const read=b.op==='list'
     if(!manage&&!read)data={error:'Desktop ist im Lesemodus'}
+    else if(uncertainWrite&&!read)data={error:'Änderung unbestätigt. Erst Plugin-Status prüfen und SSH neu verbinden.'}
     else if(writing||reading>=4||(!read&&reading))data={error:'Desktop ausgelastet. Bitte erneut versuchen.'}
     else{
       if(read)reading++
@@ -54,7 +61,7 @@ async function handle(line){
       try{data=await plugins(call,b)}
       finally{if(read)reading--;else writing=false}
     }
-  }catch{if(id===undefined)return;data={error:'Desktop-Anfrage abgelehnt'}}
+  }catch{if(id===undefined)return;data={error:uncertainWrite?'Status prüfen. Änderungen bis zur Neuverbindung gesperrt.':'Desktop-Anfrage abgelehnt'}}
   if(ssh.stdin.writable)ssh.stdin.write(JSON.stringify({id,data})+'\n')
 }
 ssh.stdin.on('error',()=>ssh.kill())

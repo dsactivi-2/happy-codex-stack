@@ -1,6 +1,7 @@
 """Generate a self-contained Portainer file and standalone Bash installer."""
 from pathlib import Path
-import os, textwrap
+import os
+import textwrap
 os.chdir(Path(__file__).resolve().parents[1])
 def read(p):
     return Path(p).read_text()

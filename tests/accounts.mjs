@@ -1,4 +1,5 @@
 import test from 'node:test'
+import {spawnSync} from 'node:child_process'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -76,4 +77,13 @@ test('Hub validates model, uses single-use PKCE and keeps keys out of responses'
   assert.deepEqual(await handle({provider:'mistral',op:'status'}),{linked:true,model:'model'})
   assert.equal(fs.statSync(home+'/.happy-gateways.json').mode&0o777,0o600)
   assert.equal(restarts,2)
+})
+
+test('Status reaches the daemon token lookup even without the pairing module',t=>{
+  const home=fs.mkdtempSync(os.tmpdir()+'/happy-manage-')
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}))
+  fs.copyFileSync(new URL('../agent/manage.mjs',import.meta.url),home+'/manage.mjs')
+  const result=spawnSync(process.execPath,[home+'/manage.mjs','status'],{env:{HOME:home},encoding:'utf8'})
+  assert.equal(result.status,1)
+  assert.match(result.stderr,/ENOENT.*agent[/]token/)
 })

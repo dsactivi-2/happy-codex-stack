@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import {pairing} from './pair.mjs'
 import http from 'node:http'
 import { readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -32,7 +31,7 @@ try {
   const [cmd,...args]=process.argv.slice(2)
   const endpoint='integrations/happy'
   if(cmd==='pair'||cmd==='status'){
-    const i=cmd==='pair'?await pairing(request)():(await request(endpoint)).integration
+    const i=cmd==='pair'?await (await import("./pair.mjs")).pairing(request)():(await request(endpoint)).integration
     console.log(hostname(),i.status,i.error?.code||'')
     if(cmd==='pair'&&i.authorization?.data)
       execFileSync('qrencode',['-t','ANSIUTF8'],{input:i.authorization.data,stdio:['pipe','inherit','inherit']})

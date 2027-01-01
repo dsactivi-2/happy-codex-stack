@@ -6,6 +6,38 @@
 <main>
 <form id="auth" class="box"><span class="label">ADMINISTRATION</span><h1>Anmelden</h1><p>Auf dem Server mit <code>sudo /opt/happy-codex/happy key</code> anzeigen.</p><input id="key" required type="password" autocomplete="current-password" placeholder="Zugangsschlüssel" aria-label="Zugangsschlüssel"><button class="primary">Anmelden →</button><p id="loginerror" role="alert"></p></form>
 <section id="desk" hidden>
+<nav id="tabs" aria-label="Verwaltung"><button data-page="local" class="active">Agenten</button><button data-page="cloud">Boat Cloud</button><button data-page="plugins">Plugins</button></nav>
+<section id="cloud" hidden>
+<div class="row"><h1>Boat Cloud</h1><button id="reloadCloud">Aktualisieren</button></div>
+<div class="box">
+<div class="row"><strong id="cost">Verbindung prüfen</strong><a href="https://boat.dev/dashboard" target="_blank" rel="noreferrer">Boat Dashboard ↗</a></div>
+<details id="settings"><summary>Zugang und Limits</summary>
+<form id="boatConfig">
+<label>Boat-API-Schlüssel<input type="password" name="secret" autocomplete="off" placeholder="Zum Beibehalten leer lassen"></label>
+<label>Boat-Umgebung für neue VMs<input name="environment" pattern="[a-zA-Z0-9_\-]{1,64}" placeholder="Leer = ohne Kontozugänge"></label>
+<label>Max. aktive VMs<input name="max" type="number" required min="1" max="10"></label>
+<label>Auto-Stopp in Minuten<input name="minutes" type="number" required min="5" max="120"></label>
+<label>Startgrenze in USD pro Monat<input name="budget" type="number" required min="0.01" step="0.01"></label>
+<button class="primary">Speichern und prüfen</button>
+</form>
+<p>Für Codex eine passende Umgebung mit Zugang bei Boat einrichten. Eine Desktop-Anmeldung wird nicht übertragen. Laufende Aufträge können den Auto-Stopp verschieben. Die Grenze blockiert neue Aufträge und Starts anhand gemeldeter VM-Kosten. Laufende Kosten und Modellgebühren sind nicht gedeckelt.</p>
+<button id="disconnect">Zugang entfernen</button>
+</details></div>
+<div id="provision" hidden class="box">
+<div class="row"><strong>Neue private VM</strong><select id="size" aria-label="VM-Größe"><option value="small">Small</option><option value="default">Standard</option></select></div>
+<textarea id="initial" maxlength="12000" placeholder="Optionaler Codex-Auftrag für eine neue VM" aria-label="Startauftrag"></textarea>
+<div class="actions"><button class="primary" id="launch">VM starten</button><button id="queue">Auftrag einreihen</button></div>
+<p>Jeder eingereihte Auftrag startet automatisch eine eigene VM, sobald ein Platz frei ist. Wartezeit bis zu einer Stunde. VMs stoppen nach dem Boat-Zeitlimit.</p>
+<div id="jobs"></div>
+</div>
+<div id="machines"></div>
+</section>
+<section id="plugins" hidden>
+<div class="row"><h1>Plugins</h1><select id="machine" aria-label="Computer"></select><button id="reloadPlugins">Aktualisieren</button></div>
+<div id="catalog" class="box"></div>
+</section>
+<section id="local">
+
 <div class="row"><h1>Übersicht</h1><button id="refresh">↻ Aktualisieren</button></div>
 <div id="nodes"></div>
 <div class="row"><h2>Compute-Runner</h2><small id="time"></small></div><div id="runners"></div>
@@ -16,7 +48,7 @@
 <div id="timeline"></div>
 <form id="send" hidden><textarea required maxlength="12000" placeholder="Nachricht an den Agenten …" aria-label="Nachricht"></textarea><div class="row"><select id="models" aria-label="Modell"></select><button class="primary">Senden →</button></div></form>
 <p id="notice"></p></article></div>
-</section></main>
+</section></section></main>
 <dialog><div class="row"><strong id="heading"></strong><button id="close" aria-label="Schließen">✕</button></div>
 <form id="project"><label>GitHub-Repository (optional)<input id="repo" placeholder="owner/repository" maxlength="140"></label><p>Leer lassen, um /workspace zu öffnen. Private Repos benötigen Git-Zugriff auf dem Ziel.</p><select id="runner" aria-label="Ausführungsort"></select><button class="primary">Projekt öffnen</button></form>
 <form id="session"><label>Titel der Sitzung<input id="name" required maxlength="100"></label><button class="primary">Sitzung anlegen</button></form>

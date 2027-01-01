@@ -12,7 +12,7 @@ RUN install -d -o node -g node /workspace /home/node/happy /home/node/happy/conf
 COPY --chown=node:node happy.toml /home/node/happy/config/
 COPY --chmod=755 manage.mjs /usr/local/bin/manage
 RUN install -d -m 700 -o node -g node /bridge /join-build /join-test
-COPY --chmod=644 bridge.mjs start.sh /opt/
+COPY --chmod=644 bridge.mjs plugins.mjs start.sh /opt/
 USER node
 WORKDIR /workspace
 CMD ["sh","/opt/start.sh"]

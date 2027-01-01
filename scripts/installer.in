@@ -97,7 +97,7 @@ CONTROL
 chmod 700 happy
 docker compose -p happy-codex up -d --wait --wait-timeout 1500 || { ./happy status; fail 'Start prüfen mit sudo /opt/happy-codex/happy logs happy'; }
 connected=0
-for i in {1..24}; do
+for _ in {1..24}; do
  if docker compose -p happy-codex exec -T dashboard node -e '
   const http=require("node:http")
   const req=http.request({socketPath:"/links/hub/api.sock",method:"POST"},res=>{
@@ -114,7 +114,7 @@ for i in {1..24}; do
 done
 ((connected)) || fail 'Runner-Verbindung prüfen mit sudo /opt/happy-codex/happy logs hub'
 ready=0
-for i in {1..30}; do
+for _ in {1..30}; do
  if curl --noproxy '*' --resolve "$domain:443:127.0.0.1" --max-time 5 -fsS "https://$domain/" 2>/dev/null | grep -F "https://$domain" >/dev/null; then ready=1; break; fi
  sleep 4
 done

@@ -1,4 +1,6 @@
 // Only a per-node Unix socket is shared with the management service.
+import {pairing} from './pair.mjs'
+import {accounts} from './accounts.mjs'
 import {plugins} from './plugins.mjs'
 import http from 'node:http'
 import net from 'node:net'
@@ -18,6 +20,8 @@ const command = args => {
   for(const signal of ['SIGTERM','SIGINT']) process.on(signal,()=>child.kill(signal))
   child.on('exit',code=>process.exit(code??1))
 }
+const freshPair=pairing(call)
+const login=accounts({home,call,role,restart:()=>setTimeout(()=>process.kill(process.pid,'SIGTERM'),700)})
 if(role==='runner'){
   while(!fs.existsSync('/join/token')) await wait(1000)
   command(['runner','--endpoint','unix:/join/link.sock','--token-file','/join/token'])
@@ -49,7 +53,7 @@ if(role==='runner'){
       fs.rmSync(path+'/link.sock',{force:true})
       link.listen(path+'/link.sock')
     }
-    fs.writeFileSync(home+'/happy/config/happy.toml',config,{mode:0o600})
+    fs.writeFileSync(home+'/happy/config/happy.toml',config+login.configure(),{mode:0o600})
   }
   if(!process.env.BRIDGE_ONLY) command(['run'])
   startBridge()
@@ -88,10 +92,11 @@ async function catalog(){
     for(const m of p.models||[]){
       const info=config.models[m.id]
       if(!m.enabled||!info) continue
-      if(role==='hub'&&!m.id.startsWith('openai/')) continue
-      if(role!=='hub'&&!m.id.startsWith('codex-cli/')) continue
-      if(p.type!=='codex'&&providerId!=='codex') continue
-      modes.push({providerId,modelId:m.id,effort:info.defaultEffort||info.efforts[0],serviceTier:null,permissionMode:'auto'})
+      if(m.hidden)continue
+      if(p.type==='codex'){
+        if(!m.id.startsWith(role==='hub'?'openai/':'codex-cli/'))continue
+      }else if(p.type!=='claude'&&!(role==='hub'&&['openrouter','mistral'].includes(providerId)))continue
+      modes.push({providerId,modelId:m.id,effort:info.defaultEffort||info.efforts?.[0]||null,serviceTier:null,permissionMode:'auto'})
     }
   }
   return modes
@@ -117,10 +122,11 @@ async function action(b){
     }
     return result
   }
+  if(b.action==='account')return login.handle(b)
   if(b.action==='plugins')return plugins(call,b)
   if(b.action==='state'){
     const [{integration},{workspaces},{runners},modes]=await Promise.all([call('integrations/happy'),call('workspaces'),call('runners'),catalog()])
-    return {status:integration.status,memory:metrics(),login:fs.existsSync(home+'/.codex/auth.json'),modes,
+    return {status:integration.status,memory:metrics(),login:await login.handle({provider:'codex',op:'status'}).then(s=>s.linked).catch(()=>fs.existsSync(home+'/.codex/auth.json')),modes,
       runners:runners.map(({id,status,machine})=>({id,status,host:machine?.hostname,platform:machine?.platform})),
       projects:workspaces.filter(w=>w.status==='active'&&!w.botId).map(w=>({
         id:w.id,name:w.name,runner:w.compute?.runnerId,init:w.initialization?.status,
@@ -128,8 +134,8 @@ async function action(b){
       }))}
   }
   if(b.action==='pair'){
-    const {integration:i}=await call('integrations/happy/start',null)
-    return {status:i.status,qr:i.authorization?.data?execFileSync('qrencode',['-t','PNG','-s','6','-o','-'],{input:i.authorization.data}).toString('base64'):null}
+    const i=await freshPair()
+    return {status:i.status,remaining:i.authorization?.expiresAt-Date.now(),qr:!i.configured&&i.authorization?.data?execFileSync('qrencode',['-t','PNG','-s','6','-o','-'],{input:i.authorization.data}).toString('base64'):null}
   }
   if(b.action==='project'){
     valid(!b.runner||(role==='hub'&&runnerIds.includes(b.runner)))

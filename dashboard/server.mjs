@@ -23,7 +23,7 @@ function bridge(node,body){
       res.on('data',chunk=>{s+=chunk;if(s.length>3000000)req.destroy(Error('limit'))})
       res.on('end',()=>{try{resolve(JSON.parse(s))}catch{reject(Error('invalid'))}})
     })
-    req.setTimeout(18000,()=>req.destroy(Error('Timeout'))).on('error',reject).end(JSON.stringify(body))
+    req.setTimeout(34000,()=>req.destroy(Error('Timeout'))).on('error',reject).end(JSON.stringify(body))
   })
 }
 const telemetryFile=process.env.TELEMETRY_FILE||'/run/secrets/telemetry-read'
@@ -40,7 +40,7 @@ const ops=operations({root:process.env.STATE_DIR||'/state',allowed:process.env.J
     token:fs.existsSync(writeAccess)?fs.readFileSync(writeAccess,'utf8').trim():''},
   cloudProject:process.env.OVERFLOW_PROJECT,boat,bridge})
 setInterval(()=>ops.tick().catch(()=>console.error('Warteschlange prüfen')),5000).unref()
-const allowed=new Set(['plugins','pair','messages','new','send','abort','project'])
+const allowed=new Set(['account','plugins','pair','messages','new','send','abort','project'])
 http.createServer(async(req,res)=>{
   const json=(status,value)=>res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(value))
   res.setHeader('Cache-Control','no-store')

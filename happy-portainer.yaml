@@ -4,6 +4,7 @@ x-agent: &agent
   entrypoint: ["/bin/sh","-ec"]
   command:
     - |
+      #!/bin/sh
       set -eu
       if [ ! -f /opt/installed ]; then
         export HOME=/root DEBIAN_FRONTEND=noninteractive
@@ -22,11 +23,154 @@ x-agent: &agent
         rm /tmp/a.tgz /tmp/happy-agent-linux-*
         if [ "$$ROLE" != runner ]; then
           npm install -g @openai/codex@0.180.0
+          npm install -g @anthropic-ai/claude-code@2.1.358
           codex --version
+          claude --version
           npm cache clean --force
         fi
         touch /opt/installed
       fi
+      cat >/opt/pair.mjs <<'HAPPY_FILE'
+      // Happy /start may join a pending request. Never unlink a configured account here.
+      export function pairing(call,now=Date.now){
+        const path='integrations/happy'
+        let running=false,last
+        return async function fresh(){
+          if(running)throw Error('pair_busy')
+          running=true
+          try{
+            let {integration:state}=await call(path)
+            if(state.configured)return state
+            const previous=state.authorization?.data
+            if(state.status==='pairing'){
+              state=(await call(path+'/cancel',null)).integration
+              if(state.configured)return state
+              if(state.status==='pairing')throw Error('pair_busy')
+            }
+            const {integration}=await call(path+'/start',null)
+            if(integration.configured)return integration
+            const a=integration.authorization
+            if(integration.status!=='pairing'||!a?.data||a.data===previous||a.data===last||
+               !Number.isFinite(a.expiresAt)||a.expiresAt<=now())throw Error('pair_unavailable')
+            last=a.data
+            return integration
+          }finally{running=false}
+        }
+      }
+      HAPPY_FILE
+      cat >/opt/accounts.mjs <<'HAPPY_FILE'
+      import fs from 'node:fs'
+      import {createHash,randomBytes} from 'node:crypto'
+
+      const vendors={
+        openrouter:{name:'OpenRouter',base:'https://openrouter.ai/api/v1',env:'OPENROUTER_API_KEY'},
+        mistral:{name:'Mistral',base:'https://api.mistral.ai/v1',env:'MISTRAL_API_KEY'}
+      }
+      function check(ok,code='invalid_request'){if(!ok)throw Error(code)}
+      function validModel(model){
+        return typeof model==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,160}$$/.test(model)
+      }
+      function secret(s){check(typeof s==='string'&&/^[!-~]{8,4096}$$/.test(s),'invalid_key');return s}
+      export function accounts({home,call,role,restart,request=fetch}){
+        const file=home+'/.happy-gateways.json'
+        const read=()=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{}
+        let flow,busy=false
+        function configure(){
+          const stored=read()
+          let config=''
+          for(const [id,v] of Object.entries(vendors)){
+            if(!stored[id])continue
+            const {model,key}=stored[id]
+            check(validModel(model))
+            process.env[v.env]=secret(key)
+            config+='\n[providers.'+id+']\ntype = "openai_compatible"\nenabled = true\nname = "'+v.name+'"\nbase_url = "'+v.base+'"\napi_key_env = "'+v.env+'"\nmodels = ["'+model+'"]\n'
+            if(id==='openrouter')config+='reasoning_field = "reasoning"\n'
+          }
+          return config
+        }
+        async function vendor(url,options={}){
+          const response=await request(url,{...options,redirect:'error',signal:AbortSignal.timeout(9000)})
+          check(response.ok,'provider_rejected')
+          return response.json()
+        }
+        async function native(id,b){
+          const path='providers/'+id+'/sign-in'
+          let result
+          if(b.op==='status')result=await call(path)
+          else if(b.op==='start')result=await call(path,{method:id==='codex'?'device':'browser'})
+          else if(b.op==='cancel')result=await call(path+'/cancel',{})
+          else if(b.op==='code'&&id==='claude'){
+            check(typeof b.code==='string'&&b.code.trim()&&b.code.length<=2048)
+            result=await call(path+'/code',{code:b.code.trim()})
+          }else throw Error('invalid_request')
+          const {installed,operation,account}=result.providerSignIn
+          const auth=operation?.authorization
+          const data={installed,linked:!!account,status:operation?.status||'idle'}
+          if(auth&&['running','waiting'].includes(data.status)){
+            const url=new URL(auth.url)
+            const hosts=id==='codex'?['openai.com','chatgpt.com']:['anthropic.com','claude.ai','claude.com']
+            check(url.protocol==='https:'&&hosts.some(h=>url.hostname===h||url.hostname.endsWith('.'+h)),'invalid_login_url')
+            Object.assign(data,{url:url.href,userCode:auth.userCode,acceptsCode:auth.acceptsCode})
+          }
+          return data
+        }
+        async function action(b){
+          const id=b.provider
+          if(id==='codex'||id==='claude')return native(id,b)
+          check(role==='hub'&&Object.hasOwn(vendors,id))
+          const v=vendors[id],stored=read()
+          if(b.op==='status')return {linked:!!stored[id],model:stored[id]?.model}
+          if(b.op==='start'&&id==='openrouter'){
+            const verifier=randomBytes(48).toString('base64url')
+            flow={verifier,expires:Date.now()+600000}
+            const challenge=createHash('sha256').update(verifier).digest('base64url')
+            return {url:'https://openrouter.ai/auth?code_challenge='+challenge+'&code_challenge_method=S256&key_label=Happy%20Hub',acceptsCode:true}
+          }
+          check(b.confirm===true)
+          let update
+          if(b.op!=='remove'){
+            check(validModel(b.model),'invalid_model')
+            let key
+            if(b.op==='code'&&id==='openrouter'){
+              check(flow&&flow.expires>Date.now(),'login_expired')
+              // Validate against the public catalog before creating a real key.
+              const catalog=await vendor(v.base+'/models')
+              check(catalog.data?.some(m=>m.id===b.model),'invalid_model')
+              const verifier=flow.verifier
+              const data=await vendor(v.base+'/auth/keys',{method:'POST',headers:{'content-type':'application/json'},
+                body:JSON.stringify({code:secret(b.code),code_verifier:verifier,code_challenge_method:'S256'})})
+              key=secret(data.key)
+              flow=undefined
+            }else{
+              check(b.op==='save')
+              key=secret(b.secret||stored[id]?.key)
+              const headers={authorization:'Bearer '+key}
+              if(id==='openrouter')await vendor(v.base+'/key',{headers})
+              const result=await vendor(v.base+'/models',{headers})
+              check(result.data?.some(m=>m.id===b.model),'invalid_model')
+            }
+            update={key,model:b.model}
+          }
+          // One bridge process per hub volume. Merge synchronously after all network I/O.
+          const latest=read()
+          if(update)latest[id]=update
+          else delete latest[id]
+          const temp=file+'.'+randomBytes(12).toString('hex')
+          try{
+            fs.writeFileSync(temp,JSON.stringify(latest),{mode:0o600,flag:'wx'})
+            fs.renameSync(temp,file)
+          }finally{fs.rmSync(temp,{force:true})}
+          restart()
+          return {restart:true}
+        }
+        return {configure,async handle(b){
+          if(b.op==='status')return action(b)
+          check(!busy,'request_busy')
+          busy=true
+          try{return await action(b)}finally{busy=false}
+        }}
+      }
+      HAPPY_FILE
       cat >/opt/plugins.mjs <<'HAPPY_FILE'
       // Happy Desktop uses different APIs for standalone daemons and team catalogs.
       // Return selected metadata only. Never forward paths, manifests or credentials.
@@ -81,6 +225,8 @@ x-agent: &agent
       HAPPY_FILE
       cat >/opt/bridge.mjs <<'HAPPY_FILE'
       // Only a per-node Unix socket is shared with the management service.
+      import {pairing} from './pair.mjs'
+      import {accounts} from './accounts.mjs'
       import {plugins} from './plugins.mjs'
       import http from 'node:http'
       import net from 'node:net'
@@ -100,6 +246,8 @@ x-agent: &agent
         for(const signal of ['SIGTERM','SIGINT']) process.on(signal,()=>child.kill(signal))
         child.on('exit',code=>process.exit(code??1))
       }
+      const freshPair=pairing(call)
+      const login=accounts({home,call,role,restart:()=>setTimeout(()=>process.kill(process.pid,'SIGTERM'),700)})
       if(role==='runner'){
         while(!fs.existsSync('/join/token')) await wait(1000)
         command(['runner','--endpoint','unix:/join/link.sock','--token-file','/join/token'])
@@ -131,7 +279,7 @@ x-agent: &agent
             fs.rmSync(path+'/link.sock',{force:true})
             link.listen(path+'/link.sock')
           }
-          fs.writeFileSync(home+'/happy/config/happy.toml',config,{mode:0o600})
+          fs.writeFileSync(home+'/happy/config/happy.toml',config+login.configure(),{mode:0o600})
         }
         if(!process.env.BRIDGE_ONLY) command(['run'])
         startBridge()
@@ -170,10 +318,11 @@ x-agent: &agent
           for(const m of p.models||[]){
             const info=config.models[m.id]
             if(!m.enabled||!info) continue
-            if(role==='hub'&&!m.id.startsWith('openai/')) continue
-            if(role!=='hub'&&!m.id.startsWith('codex-cli/')) continue
-            if(p.type!=='codex'&&providerId!=='codex') continue
-            modes.push({providerId,modelId:m.id,effort:info.defaultEffort||info.efforts[0],serviceTier:null,permissionMode:'auto'})
+            if(m.hidden)continue
+            if(p.type==='codex'){
+              if(!m.id.startsWith(role==='hub'?'openai/':'codex-cli/'))continue
+            }else if(p.type!=='claude'&&!(role==='hub'&&['openrouter','mistral'].includes(providerId)))continue
+            modes.push({providerId,modelId:m.id,effort:info.defaultEffort||info.efforts?.[0]||null,serviceTier:null,permissionMode:'auto'})
           }
         }
         return modes
@@ -199,10 +348,11 @@ x-agent: &agent
           }
           return result
         }
+        if(b.action==='account')return login.handle(b)
         if(b.action==='plugins')return plugins(call,b)
         if(b.action==='state'){
           const [{integration},{workspaces},{runners},modes]=await Promise.all([call('integrations/happy'),call('workspaces'),call('runners'),catalog()])
-          return {status:integration.status,memory:metrics(),login:fs.existsSync(home+'/.codex/auth.json'),modes,
+          return {status:integration.status,memory:metrics(),login:await login.handle({provider:'codex',op:'status'}).then(s=>s.linked).catch(()=>fs.existsSync(home+'/.codex/auth.json')),modes,
             runners:runners.map(({id,status,machine})=>({id,status,host:machine?.hostname,platform:machine?.platform})),
             projects:workspaces.filter(w=>w.status==='active'&&!w.botId).map(w=>({
               id:w.id,name:w.name,runner:w.compute?.runnerId,init:w.initialization?.status,
@@ -210,8 +360,8 @@ x-agent: &agent
             }))}
         }
         if(b.action==='pair'){
-          const {integration:i}=await call('integrations/happy/start',null)
-          return {status:i.status,qr:i.authorization?.data?execFileSync('qrencode',['-t','PNG','-s','6','-o','-'],{input:i.authorization.data}).toString('base64'):null}
+          const i=await freshPair()
+          return {status:i.status,remaining:i.authorization?.expiresAt-Date.now(),qr:!i.configured&&i.authorization?.data?execFileSync('qrencode',['-t','PNG','-s','6','-o','-'],{input:i.authorization.data}).toString('base64'):null}
         }
         if(b.action==='project'){
           valid(!b.runner||(role==='hub'&&runnerIds.includes(b.runner)))
@@ -260,7 +410,7 @@ x-agent: &agent
         }).listen(sock)
       }
       HAPPY_FILE
-      cat >/usr/local/bin/manage <<'HAPPY_FILE'
+      cat >/opt/manage.mjs <<'HAPPY_FILE'
       #!/usr/bin/env node
       import http from 'node:http'
       import { readFileSync } from 'node:fs'
@@ -294,7 +444,7 @@ x-agent: &agent
         const [cmd,...args]=process.argv.slice(2)
         const endpoint='integrations/happy'
         if(cmd==='pair'||cmd==='status'){
-          const {integration:i}=await (cmd==='pair'?request(endpoint+'/start',null):request(endpoint))
+          const i=cmd==='pair'?await (await import("./pair.mjs")).pairing(request)():(await request(endpoint)).integration
           console.log(hostname(),i.status,i.error?.code||'')
           if(cmd==='pair'&&i.authorization?.data)
             execFileSync('qrencode',['-t','ANSIUTF8'],{input:i.authorization.data,stdio:['pipe','inherit','inherit']})
@@ -309,6 +459,7 @@ x-agent: &agent
       }catch(e){console.error(e.message);process.exitCode=1}
       HAPPY_FILE
       cat >/opt/start.sh <<'HAPPY_FILE'
+      #!/bin/sh
       set -eu
       umask 077
       export HOME=/home/node
@@ -319,8 +470,9 @@ x-agent: &agent
       fi
       exec node /opt/bridge.mjs
       HAPPY_FILE
-      chmod 755 /usr/local/bin/manage
-      chmod 644 /opt/plugins.mjs /opt/start.sh /opt/bridge.mjs
+      chmod 755 /opt/manage.mjs
+      ln -sf /opt/manage.mjs /usr/local/bin/manage
+      chmod 644 /opt/pair.mjs /opt/accounts.mjs /opt/plugins.mjs /opt/start.sh /opt/bridge.mjs
       chown --no-dereference node:node /home/node /workspace
       if [ "$$ROLE" != runner ]; then chown node:node /bridge; fi
       if [ "$$ROLE" = hub ]; then chown node:node /join-build /join-test; fi
@@ -364,13 +516,15 @@ services:
                 reverse_proxy happy:3005
             }
         }
+
+        import /config/portainer/*.caddy
         HAPPY_FILE
         exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
-    networks: [proxy]
+    networks: [proxy, management]
     environment:
       HAPPY_DOMAIN: "${HAPPY_DOMAIN:?HAPPY_DOMAIN fehlt}"
-      NO_PROXY: happy,dashboard,localhost,127.0.0.1
-      no_proxy: happy,dashboard,localhost,127.0.0.1
+      NO_PROXY: happy,happy-portainer,dashboard,localhost,127.0.0.1
+      no_proxy: happy,happy-portainer,dashboard,localhost,127.0.0.1
     ports: ["80:80", "443:443", "443:443/udp"]
     volumes: [certs:/data, caddyconfig:/config]
     security_opt: ["no-new-privileges:true"]
@@ -1265,7 +1419,7 @@ services:
               res.on('data',chunk=>{s+=chunk;if(s.length>3000000)req.destroy(Error('limit'))})
               res.on('end',()=>{try{resolve(JSON.parse(s))}catch{reject(Error('invalid'))}})
             })
-            req.setTimeout(18000,()=>req.destroy(Error('Timeout'))).on('error',reject).end(JSON.stringify(body))
+            req.setTimeout(34000,()=>req.destroy(Error('Timeout'))).on('error',reject).end(JSON.stringify(body))
           })
         }
         const telemetryFile=process.env.TELEMETRY_FILE||'/run/secrets/telemetry-read'
@@ -1282,7 +1436,7 @@ services:
             token:fs.existsSync(writeAccess)?fs.readFileSync(writeAccess,'utf8').trim():''},
           cloudProject:process.env.OVERFLOW_PROJECT,boat,bridge})
         setInterval(()=>ops.tick().catch(()=>console.error('Warteschlange prüfen')),5000).unref()
-        const allowed=new Set(['plugins','pair','messages','new','send','abort','project'])
+        const allowed=new Set(['account','plugins','pair','messages','new','send','abort','project'])
         http.createServer(async(req,res)=>{
           const json=(status,value)=>res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(value))
           res.setHeader('Cache-Control','no-store')
@@ -1340,7 +1494,7 @@ services:
         <main>
         <form id="auth" class="box"><span class="label">ADMINISTRATION</span><h1>Anmelden</h1><p>Auf dem Server mit <code>sudo /opt/happy-codex/happy key</code> anzeigen.</p><input id="key" required type="password" autocomplete="current-password" placeholder="Zugangsschlüssel" aria-label="Zugangsschlüssel"><button class="primary">Anmelden →</button><p id="loginerror" role="alert"></p></form>
         <section id="desk" hidden>
-        <nav id="tabs" aria-label="Verwaltung"><button data-page="local" class="active">Agenten</button><button data-page="operations">Betrieb</button><button data-page="cloud">Boat Cloud</button><button data-page="plugins">Plugins</button></nav>
+        <nav id="tabs" aria-label="Verwaltung"><button data-page="local" class="active">Agenten</button><button data-page="accounts">Konten</button><button data-page="operations">Betrieb</button><button data-page="cloud">Boat Cloud</button><button data-page="plugins">Plugins</button></nav>
         <section id="operations" hidden>
         <div class="row"><h1>Betrieb</h1><button id="sample">Neu messen</button></div>
         <div class="box"><div class="row"><strong id="fresh">Messung ausstehend</strong><small>Alle 10 Sekunden</small></div>
@@ -1363,6 +1517,27 @@ services:
         <section class="box"><h2>Pull Request prüfen</h2><form id="inspectPr"><div class="row">
         <label>PR-Nummer<input id="prNumber" type="number" min="1" required></label><button>GitHub und Graphify lesen</button></div></form>
         <p>Prüfung im oben gewählten Projekt. Übernahme, Veröffentlichung und Merge erfolgen manuell.</p><div id="findings"></div></section>
+        </section>
+        <section id="accounts" hidden>
+        <h1>Konten verbinden</h1>
+        <div class="box">
+        <div class="actions">
+        <label>Computer <select id="loginTarget"></select></label>
+        <label>Anbieter <select id="vendor"></select></label>
+        <button id="loginCheck">Status prüfen</button>
+        </div>
+        <p id="accountStatus" role="status"></p>
+        <div class="actions"><button id="beginLogin" class="primary">Mit Konto anmelden</button><button id="cancelLogin" hidden>Abbrechen</button></div>
+        <div id="grant" aria-live="polite"></div>
+        <form id="credential" hidden>
+        <label id="modelField">Modell-ID<input id="modelId" maxlength="161" placeholder="Anbieter/Modell"></label>
+        <label><span id="fieldTitle">API-Schlüssel</span><input type="password" autocomplete="off" id="credentialInput" maxlength="4096"></label>
+        <button class="primary">Bestätigen</button>
+        </form>
+        <p id="gatewayNote" hidden>Der Schlüssel bleibt im persönlichen Volume der Zentrale. Beim Speichern startet die Zentrale neu. Bestehende Sitzungen vorher beenden. API-Nutzung kann Kosten verursachen.</p>
+        <button id="forgetProvider" hidden>Lokalen Schlüssel entfernen</button>
+        </div>
+        <p>Die Kontoanmeldung gilt jeweils für den gewählten Computer. OpenRouter und Mistral stehen in der Zentrale mit Build und Test zur Verfügung. Die Happy-App wird getrennt über „Handy koppeln“ verbunden.</p>
         </section>
         <section id="cloud" hidden>
         <div class="row"><h1>Boat Cloud</h1><button id="reloadCloud">Aktualisieren</button></div>
@@ -1431,6 +1606,7 @@ services:
         #cycleDetails{max-height:min(65vh,650px);overflow:auto;overflow-wrap:anywhere}#cycleDetails p{padding:6px 0;margin:0}#projectCycle .actions{margin-top:12px;flex-wrap:wrap}
 
         #cycleDetails h3{font-size:15px;margin:20px 0 6px;color:#125047}#cycleDetails .issueLine{display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;padding:11px 0;border-top:1px solid #d7e1e2;font-size:14px}#cycleDetails .issueLine a{color:#006653;text-decoration:underline}#cycleDetails .issueLine button{padding:6px 10px;font-size:13px}
+        #accounts .box{max-width:760px}#accounts select{margin:6px 0;max-width:100%}#grant{margin:16px 0}#grant p{font-size:18px;font-weight:600}#qr small{display:block;margin-bottom:12px}
         HAPPY_FILE
         cat >app.js <<'HAPPY_FILE'
         const $$=s=>document.querySelector(s)
@@ -1458,6 +1634,7 @@ services:
         }
         function logout(){
           clearOperations()
+          resetAccount()
           clearCloud()
           key=''
           $$('#key').value=''
@@ -1481,7 +1658,7 @@ services:
             const top=el('div','','row')
             top.append(el('strong',name),badge(!item.error))
             b.append(top,el('small',item.error?'Keine Verbindung':count+' Sitzungen · '+(item.status==='connected'?'Gekoppelt':'Nicht gekoppelt')),
-              el('small',item.error?'Daemon prüfen':(item.login?'Codex-Login vorhanden':'Login offen')+(mem?' · '+mem.used+' MiB':'')))
+              el('small',item.error?'Daemon prüfen':(item.login?'Codex aktiv':'Codex-Login offen')+(mem?' · '+mem.used+' MiB':'')))
             return b
           }))
           $$('#time').textContent='Stand '+new Date().toLocaleTimeString('de-DE')
@@ -1517,7 +1694,7 @@ services:
           $$('#thread').textContent=current?.title||'Sitzung'
           $$('#stop').hidden=!current||current.status==='idle'
           $$('#send').hidden=!current||!d.modes.length
-          $$('#notice').textContent=d.error?'Dienst nicht erreichbar.':!d.modes.length?'Kein passendes Modell aktiv. Auf dem Server anmelden und den Dienst neu starten.':node==='hub'?'Happy führt diese Aufgabe im gewählten Arbeitsbereich aus.':'Codex CLI verwendet die eigene Sandbox.'
+          $$('#notice').textContent=d.error?'Dienst nicht erreichbar.':!d.modes.length?'Kein passendes Modell aktiv. Unter Konten anmelden.':node==='hub'?'Happy führt diese Aufgabe im gewählten Arbeitsbereich aus.':'Das gewählte Modell verarbeitet die Nachrichten dieses Projekts.'
           if(current)historyFor(selected).catch(report)
           else $$('#timeline').replaceChildren(el('p','Wähle eine Sitzung oder lege eine neue an.'))
         }
@@ -1567,7 +1744,7 @@ services:
         $$('#logout').onclick=logout
         $$('#refresh').onclick=()=>refresh().catch(report)
         $$('#close').onclick=()=>$$('dialog').close()
-        $$('dialog').onclose=()=>$$('#qr').replaceChildren()
+        $$('dialog').onclose=()=>{clearInterval(qrTimer);$$('#qr').replaceChildren()}
         $$('#add').onclick=()=>{
           $$('#runner').replaceChildren(new Option('Lokal',''),...state[node].runners.filter(r=>r.status==='connected').map(r=>new Option('Runner · '+r.id,r.id)))
           modal('project','Projekt öffnen')
@@ -1596,16 +1773,44 @@ services:
             try{await api('abort',{id:selected});await refresh()}catch(e){report(e)}
           }
         }
-        $$('#pair').onclick=async()=>{
-          const target=node
+        let pairingNow=false,qrTimer
+        async function newQR(){
+          if(pairingNow||!key)return
+          const target=node,version=generation,dialog=$$('dialog')
+          pairingNow=true
+          clearInterval(qrTimer)
+          const box=$$('#qr')
+          box.replaceChildren(el('p','Neuer QR-Code wird angefordert …'))
+          if(!dialog.open)modal('qr','Happy · '+names[node])
+          const retry=button('Neuen QR-Code anfordern',newQR,'primary')
+          const active=()=>node===target&&key&&generation===version&&dialog.open&&!box.hidden
           try{
             const data=await api('pair')
-            if(node!==target||!key)return
-            modal('qr','Happy · '+names[node])
-            $$('#qr').append(el('p',data.qr?'In der Happy-App diesen Server auswählen und den QR-Code scannen. Nach Ablauf erneut öffnen.':'Status · '+data.status))
-            if(data.qr){const img=new Image();img.alt='Happy Kopplung';img.src='data:image/png;base64,'+data.qr;$$('#qr').append(img)}
-          }catch(e){report(e)}
+            if(!active())return
+            if(!data.qr){
+              box.replaceChildren(el('p','Dieses Gerät ist bereits eingerichtet. Status · '+data.status))
+              return
+            }
+            const img=new Image(),timer=el('small')
+            img.alt='Happy Kopplung'
+            img.src='data:image/png;base64,'+data.qr
+            const end=Date.now()+data.remaining
+            box.replaceChildren(el('p','In der Happy-App zuerst '+location.origin+' als Server wählen. Dann diesen Code in der App scannen.'),img,timer,retry)
+            const update=()=>{
+              const seconds=Math.floor((end-Date.now())/1000)
+              if(!active()||seconds<=0||state[target]?.status==='connected'){
+                clearInterval(qrTimer)
+                const linked=state[target]?.status==='connected'
+                box.replaceChildren(el('p',linked?'Handy gekoppelt.':'Code abgelaufen.'),...(linked?[]:[retry]))
+              }else timer.textContent='Noch '+seconds+' Sekunden gültig'
+            }
+            qrTimer=setInterval(update,500)
+            update()
+          }catch{
+            if(active())box.replaceChildren(el('p','Kein neuer Code verfügbar. Serververbindung prüfen und erneut versuchen.'),retry)
+          }finally{pairingNow=false}
         }
+        $$('#pair').onclick=newQR
         setInterval(()=>{if(!document.hidden&&key)refresh().catch(report)},10000)
 
         let page='local',generation=0,cloudSettings
@@ -1630,9 +1835,11 @@ services:
         }
         for(const b of document.querySelectorAll('#tabs button'))b.onclick=()=>{
           generation++
+          resetAccount()
           page=b.dataset.page
           tabs()
           if(page==='operations')measure().catch(report)
+          if(page==='accounts'){targetSelect.value=node;chooseProviders()}
           if(page==='cloud')loadCloud(true).catch(report)
           if(page==='plugins')loadPlugins().catch(report)
           if(page==='local')refresh().catch(report)
@@ -1952,6 +2159,89 @@ services:
             if(key&&snapshot){snapshot.cycle=c;$$('#permitPublish').checked=false;showCycle(c);freshness();await measure()}
           }catch(e){report(e)}
         }
+        const targetSelect=$$('#loginTarget'),vendorSelect=$$('#vendor'),input=$$('#credentialInput')
+        const providers={codex:'ChatGPT / Codex',claude:'Claude',openrouter:'OpenRouter',mistral:'Mistral'}
+        for(const [id,name] of Object.entries(names))targetSelect.add(new Option(name,id))
+        let loginPoll,loginEpoch=0,loginCode=false
+        function resetAccount(){
+          clearTimeout(loginPoll)
+          loginEpoch++
+          loginCode=false
+          input.value=$$('#modelId').value=''
+          $$('#grant').replaceChildren()
+          $$('#accountStatus').textContent=''
+          for(const id of ['beginLogin','credential','cancelLogin','gatewayNote','forgetProvider'])$$('#'+id).hidden=true
+        }
+        function chooseProviders(){
+          vendorSelect.replaceChildren(...Object.entries(providers)
+            .filter(([id])=>targetSelect.value==='hub'||['codex','claude'].includes(id))
+            .map(([id,label])=>new Option(label,id)))
+          account('status')
+        }
+        async function account(op){
+          const provider=vendorSelect.value,target=targetSelect.value
+          const gateway=['openrouter','mistral'].includes(provider)
+          const mutation=['save','remove'].includes(op)||(gateway&&op==='code')
+          const status=$$('#accountStatus')
+          if(mutation&&!confirm('Die Zentrale wird neu gestartet. Änderungen jetzt anwenden?'))return
+          const version=++loginEpoch
+          clearTimeout(loginPoll)
+          if(op==='status'||op==='start'||op==='cancel')resetFields()
+          function resetFields(){
+            input.value=''
+            loginCode=false
+            $$('#grant').replaceChildren()
+            $$('#credential').hidden=$$('#cancelLogin').hidden=$$('#forgetProvider').hidden=true
+          }
+          const body={node:target,provider,op:op==='poll'?'status':op,model:$$('#modelId').value.trim(),confirm:mutation}
+          if(op==='code')body.code=input.value.trim()
+          if(op==='save')body.secret=input.value.trim()
+          status.textContent='Verbindung wird geprüft …'
+          $$('#beginLogin').hidden=true
+          $$('#gatewayNote').hidden=!gateway
+          try{
+            const d=await api('account',body)
+            if(version!==loginEpoch||!key)return
+            if(op==='code'||op==='save')input.value=''
+            if(d.restart){
+              resetFields()
+              status.textContent='Gespeichert. Die Zentrale startet neu. In Kürze den Status prüfen.'
+              return
+            }
+            const waiting=['running','waiting'].includes(d.status)
+            const linked=d.linked||d.status==='succeeded'
+            const labels={running:'Anmeldung startet …',waiting:'Freigabe ausstehend',failed:'Anmeldung fehlgeschlagen',cancelled:'Anmeldung abgebrochen'}
+            status.textContent=d.installed===false?'Anmeldeprogramm fehlt. Stack aktualisieren.':labels[d.status]||(linked?'Verbunden':'Anmeldung offen')
+            $$('#beginLogin').hidden=waiting||provider==='mistral'||d.installed===false
+            $$('#cancelLogin').hidden=!waiting
+            $$('#forgetProvider').hidden=!gateway||!d.linked
+            if(d.url){
+              const a=el('a',providers[provider]+' öffnen ↗')
+              Object.assign(a,{href:d.url,target:'_blank',rel:'noopener noreferrer'})
+              $$('#grant').replaceChildren(a)
+              if(d.userCode)$$('#grant').append(el('p','Gerätecode · '+d.userCode))
+              if(d.acceptsCode)status.textContent='Anmeldung öffnen und den Freigabecode hier einfügen.'
+            }else $$('#grant').replaceChildren()
+            loginCode=!!d.acceptsCode
+            $$('#credential').hidden=!gateway&&!loginCode
+            $$('#modelField').hidden=!gateway
+            if(gateway&&op==='status')$$('#modelId').value=d.model||(provider==='mistral'?'mistral-large-latest':'')
+            $$('#fieldTitle').textContent=loginCode?'Freigabecode':d.linked?'API-Schlüssel (leer lassen zum Beibehalten)':'API-Schlüssel'
+            if(waiting&&!loginCode)loginPoll=setTimeout(()=>account('poll'),3000)
+            if(d.status==='succeeded')status.textContent='Anmeldung erfolgreich. Modelle unter Agenten aktualisieren.'
+          }catch(e){
+            if(version===loginEpoch){
+              status.textContent=({invalid_model:'Modell-ID beim Anbieter prüfen.',provider_rejected:'Zugang oder Freigabecode abgelehnt.',invalid_key:'Schlüssel oder Code prüfen.',login_expired:'Anmeldung abgelaufen. Bitte erneut starten.'})[e.message]||e.message
+              $$('#beginLogin').hidden=provider==='mistral'
+            }
+          }
+        }
+        targetSelect.onchange=chooseProviders
+        vendorSelect.onchange=$$('#loginCheck').onclick=()=>account('status')
+        $$('#beginLogin').onclick=()=>account('start')
+        $$('#cancelLogin').onclick=()=>account('cancel')
+        $$('#forgetProvider').onclick=()=>account('remove')
+        submit('credential',()=>account(loginCode?'code':'save'))
         HAPPY_FILE
         exec node server.mjs
       - dashboard
@@ -3036,6 +3326,7 @@ services:
       - work5:/workspace
       - testjoin:/join:ro
 networks:
+  management: {internal: true}
   proxy: {}
   hubnet: {}
   net1: {}

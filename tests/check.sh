@@ -8,7 +8,7 @@ python3 tests/render.py
 [[ $before == "$(sha256sum install.sh happy-*.yaml operations.yaml)" ]]
 for f in install.sh publish.sh; do bash -n "$f"; done
 node --check desktop.mjs
-node --test tests/{variant-d,connections,broker,jobs,overflow,operations,review,triage-ui,cycle,discover,publish,source}.mjs
+node --test tests/{variant-d,accounts,connections,broker,jobs,overflow,operations,review,triage-ui,cycle,discover,publish,source}.mjs
 for f in worker/*.mjs agent/*.mjs dashboard/*.mjs dashboard/*.js; do node --check "$f"; done
 for f in happy-*.yaml garm-portainer.yaml; do docker compose -f "$f" config -q; done
 for f in happy-*.yaml; do

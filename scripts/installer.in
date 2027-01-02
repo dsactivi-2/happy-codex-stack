@@ -36,6 +36,7 @@ getent ahosts "$domain" >/dev/null || fail "Kein DNS-Eintrag für $domain. Erst 
 cd /
 export DEBIAN_FRONTEND=noninteractive
 if ! docker compose version >/dev/null 2>&1 || ! command -v curl >/dev/null; then
+ # shellcheck source=/dev/null
  source /etc/os-release
  [[ $ID == debian || $ID == ubuntu ]] || fail 'Bitte Docker Engine, Compose v2 und curl vorinstallieren.'
  apt-get update
@@ -76,6 +77,33 @@ set -eu
 cd /opt/happy-codex
 dc() { docker compose -p happy-codex -f compose.yaml "$@"; }
 case ${1:-status} in
+ portainer)
+   host=${2:-}
+   peer=${SSH_CONNECTION:-}
+   ip=${3:-${peer%% *}}
+   if [[ $host == off ]]; then
+     dc exec -T caddy rm -f /config/portainer/ui.caddy
+     dc exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+     exit
+   fi
+   [[ $host =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ && $host != "$(sed -n 's/^HAPPY_DOMAIN=//p' .env)" ]] || { echo 'Eigene Portainer-Subdomain angeben'; exit 1; }
+   if [[ -z $ip ]]; then read -rp 'Öffentliche IP deines PCs für die Freigabe: ' ip; fi
+   [[ $ip =~ ^[0-9a-fA-F:.]+$ ]] || { echo 'Einzelne IPv4 oder IPv6 erforderlich'; exit 1; }
+   test "$(docker port happy-portainer 9443/tcp)" = '127.0.0.1:9443'
+   if ! docker network inspect happy-codex_management --format '{{range .Containers}}{{println .Name}}{{end}}' | grep -Fxq happy-portainer; then
+     docker network connect happy-codex_management happy-portainer
+   fi
+   dc exec -T caddy sh -ec 'mkdir -p /config/portainer; cat >/config/portainer/ui.new; caddy validate --config /config/portainer/ui.new --adapter caddyfile; mv /config/portainer/ui.new /config/portainer/ui.caddy; caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile' <<CADDY
+$host {
+  @admin remote_ip $ip
+  handle @admin {
+    reverse_proxy happy-portainer:9000
+  }
+  respond 403
+}
+CADDY
+   echo "https://$host · freigegeben für $ip"
+   ;;
  desktop) dc exec -T dashboard node /tmp/desktop-link.mjs;;
  status) dc ps;;
  runners) dc exec -T dashboard node /tmp/runners.mjs;;
@@ -121,4 +149,4 @@ curl --noproxy '*' --resolve "$domain:443:127.0.0.1" --max-time 10 -fsS "https:/
 echo "Dashboard https://$domain/control/ · Happy Web https://$domain/"
 echo 'Variante D · Boat ist optional. Unter Cloud den Boat-Schlüssel hinterlegen. Plugins je Agent prüfen.'
 echo 'Admin-Schlüssel nur im privaten Terminal mit sudo /opt/happy-codex/happy key anzeigen.'
-echo 'In der App dieselbe Serveradresse setzen. Dann sudo /opt/happy-codex/happy login 1 ausführen und für 2, 3 und hub wiederholen.'
+echo 'In der App dieselbe Serveradresse setzen. Im Leitstand unter Konten anmelden und unter Agenten das Handy koppeln.'

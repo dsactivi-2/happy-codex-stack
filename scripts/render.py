@@ -12,16 +12,17 @@ def writefile(path,name):
     return f"cat >{path} <<'HAPPY_FILE'\n"+read(name).rstrip()+"\nHAPPY_FILE\n"
 def render(prebuilt):
     script=read('scripts/service.sh')
-    script+=writefile('/opt/plugins.mjs','agent/plugins.mjs')+writefile('/opt/bridge.mjs','agent/bridge.mjs')+writefile('/usr/local/bin/manage','agent/manage.mjs')+writefile('/opt/start.sh','agent/start.sh')
-    script+='''chmod 755 /usr/local/bin/manage
-chmod 644 /opt/plugins.mjs /opt/start.sh /opt/bridge.mjs
+    script+=writefile('/opt/pair.mjs','agent/pair.mjs')+writefile('/opt/accounts.mjs','agent/accounts.mjs')+writefile('/opt/plugins.mjs','agent/plugins.mjs')+writefile('/opt/bridge.mjs','agent/bridge.mjs')+writefile('/opt/manage.mjs','agent/manage.mjs')+writefile('/opt/start.sh','agent/start.sh')
+    script+='''chmod 755 /opt/manage.mjs
+ln -sf /opt/manage.mjs /usr/local/bin/manage
+chmod 644 /opt/pair.mjs /opt/accounts.mjs /opt/plugins.mjs /opt/start.sh /opt/bridge.mjs
 chown --no-dereference node:node /home/node /workspace
 if [ "$ROLE" != runner ]; then chown node:node /bridge; fi
 if [ "$ROLE" = hub ]; then chown node:node /join-build /join-test; fi
 exec setpriv --reuid=node --regid=node --clear-groups sh /opt/start.sh
 '''
     if prebuilt:
-        agent='''  image: local/happy-agent:variant-d
+        agent='''  image: local/happy-agent:providers
   pull_policy: never
   cap_drop: [ALL]
   command: ["sh","/opt/start.sh"]
@@ -64,11 +65,11 @@ services:
     entrypoint: ["/bin/sh","-ec"]
     command:
       - |
-'''+block(writefile('/etc/caddy/Caddyfile','scripts/Caddyfile')+'exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile',8)+'''    networks: [proxy]
+'''+block(writefile('/etc/caddy/Caddyfile','scripts/Caddyfile')+'exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile',8)+'''    networks: [proxy, management]
     environment:
       HAPPY_DOMAIN: "${HAPPY_DOMAIN:?HAPPY_DOMAIN fehlt}"
-      NO_PROXY: happy,dashboard,localhost,127.0.0.1
-      no_proxy: happy,dashboard,localhost,127.0.0.1
+      NO_PROXY: happy,happy-portainer,dashboard,localhost,127.0.0.1
+      no_proxy: happy,happy-portainer,dashboard,localhost,127.0.0.1
     ports: ["80:80", "443:443", "443:443/udp"]
     volumes: [certs:/data, caddyconfig:/config]
     security_opt: ["no-new-privileges:true"]
@@ -150,7 +151,7 @@ services:
             yaml+='      - buildjoin:/join-build\n      - testjoin:/join-test\n'
         if runner:
             yaml+=f"      - {n.split('-')[1]}join:/join:ro\n"
-    yaml+='networks:\n'+''.join(f'  {n}: {{}}\n' for n in ['proxy','hubnet','net1','net2','net3','net4','net5'])
+    yaml+='networks:\n  management: {internal: true}\n'+''.join(f'  {n}: {{}}\n' for n in ['proxy','hubnet','net1','net2','net3','net4','net5'])
     return yaml+'volumes:\n'+''.join(f'  {n}: {{}}\n' for n in volumes)
 main=render(False)
 Path('happy-portainer.yaml').write_text(main)

@@ -15,3 +15,4 @@
 #cycleDetails{max-height:min(65vh,650px);overflow:auto;overflow-wrap:anywhere}#cycleDetails p{padding:6px 0;margin:0}#projectCycle .actions{margin-top:12px;flex-wrap:wrap}
 
 #cycleDetails h3{font-size:15px;margin:20px 0 6px;color:#125047}#cycleDetails .issueLine{display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;padding:11px 0;border-top:1px solid #d7e1e2;font-size:14px}#cycleDetails .issueLine a{color:#006653;text-decoration:underline}#cycleDetails .issueLine button{padding:6px 10px;font-size:13px}
+#accounts .box{max-width:760px}#accounts select{margin:6px 0;max-width:100%}#grant{margin:16px 0}#grant p{font-size:18px;font-weight:600}#qr small{display:block;margin-bottom:12px}

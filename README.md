@@ -33,7 +33,13 @@ Den zufällig erzeugten Verwaltungsschlüssel im privaten Terminal abrufen und i
 sudo /opt/happy-codex/happy key
 ```
 
-In der Happy-App zuerst den eigenen Server einschließlich https:// auswählen. Jeden benötigten Dienst einmal autorisieren. Öffne den angezeigten Link, bestätige den Gerätecode bei OpenAI und scanne danach den QR-Code mit Happy. Gegebenenfalls die Geräteanmeldung im ChatGPT-Konto aktivieren.
+In der Happy-App zuerst dieselbe HTTPS-Adresse wie für Happy Web einstellen. Im Leitstand **Agenten → Handy koppeln** wählen und den QR-Code in der App scannen. Jeder Klick ersetzt einen offenen Versuch. Im Dialog zeigt ein Countdown die Restzeit an. **Neuen QR-Code anfordern** funktioniert auch nach Ablauf. Eine bestehende Kopplung bleibt erhalten.
+
+Unter **Konten** den gewünschten Agenten oder die Zentrale auswählen. Für ChatGPT den OpenAI-Gerätecode bestätigen, für Claude die Anmeldung im Browser abschließen. Die Geräteanmeldung muss gegebenenfalls in ChatGPT aktiviert werden. Jeden Dienst separat autorisieren. Zugangsdaten werden nicht automatisch an andere Agenten verteilt.
+
+In der Zentrale lässt sich OpenRouter über einen einmaligen Autorisierungscode oder einen API-Schlüssel verbinden. Mistral benötigt einen API-Schlüssel. Eine beim Anbieter verfügbare Modell-ID angeben. Vor dem Speichern oder Entfernen laufende Arbeiten in der Zentrale beenden, da der Hub neu startet. Schlüssel liegen im Hub-Volume in `/home/node/.happy-gateways.json` (0600) und stehen dem Happy-Prozess als Umgebungsvariablen zur Verfügung. Nur vertrauenswürdige Projekte unter diesem Benutzer ausführen und Backups schützen. Das Entfernen löscht die lokale Verbindung. Schlüssel beim Anbieter separat widerrufen.
+
+Alternativ ist die Codex-Anmeldung im Terminal möglich.
 
 ```bash
 sudo /opt/happy-codex/happy login 1
@@ -46,7 +52,7 @@ Für einen neuen QR-Code im Leitstand **Handy koppeln** wählen oder `sudo /opt/
 
 ## 3. Im Leitstand arbeiten
 
-1. **Codex 1–3** für eine unabhängige Codex-CLI-Sitzung oder **Zentrale** für Happy mit auswählbarem Compute-Runner öffnen. Der Leitstand zeigt Login-Datei, Kopplungsstatus, Speicherverbrauch und Sitzungen an. Eine vorhandene Login-Datei garantiert keine gültige Anmeldung.
+1. **Codex 1–3** für eine unabhängige Codex-CLI-Sitzung oder **Zentrale** für Happy mit auswählbarem Compute-Runner öffnen. Der Leitstand zeigt Codex-Verfügbarkeit, Kopplungsstatus, Speicherverbrauch und Sitzungen an. Die Verfügbarkeit allein garantiert keine gültige Anmeldung.
 2. **+ Projekt** wählen. Leer lassen öffnet /workspace. Für einen GitHub-Klon owner/repository eingeben. Private Repositories erfordern einen passenden Git-Zugang auf dem Zielsystem. Unter **Zentrale** den Ausführungsort lokal, Build oder Test auswählen.
 3. Nach der Initialisierung **+ Sitzung** wählen, Titel vergeben, Modell auswählen und einen Auftrag senden. Der Leitstand zeigt die letzten Textnachrichten und erlaubt das Stoppen von Läufen. Die Ansicht aktualisiert sich alle zehn Sekunden.
 
@@ -92,7 +98,15 @@ ssh -N -L 9443:127.0.0.1:9443 benutzer@server
 
 Bei abgelaufener Einrichtung hilft `sudo docker restart happy-portainer`. Der Bash-Stack erscheint als extern verwaltet.
 
-Für Verwaltung im Portainer-Editor alternativ **Stacks → Add stack → Upload** verwenden und happy-portainer.yaml mit der einzigen Pflichtvariable HAPPY_DOMAIN bereitstellen. Docker Standalone verwenden und nur einen Installationsweg wählen. In **Containers → dashboard → Console** als node mit /bin/sh den Schlüssel mit `cat /home/node/admin.key` auslesen. In codex1, codex2, codex3 und hub jeweils als node `codex login --device-auth` ausführen, den Dienst neu starten und im Leitstand koppeln.
+Optional kann der Bash-Installer das eigene `happy-portainer` über Caddy bereitstellen. Einen separaten A-Record direkt auf den VPS setzen, ohne vorgeschalteten Proxy. Vom eigenen Rechner per SSH ausführen.
+
+```bash
+ssh -4 root@happy.example.org '/opt/happy-codex/happy portainer portainer.example.org'
+```
+
+Caddy bezieht automatisch das Zertifikat und erlaubt nur die aktuelle SSH-Quelladresse. Alle Geräte hinter derselben öffentlichen IP können die Anmeldeseite erreichen. Bei IP-Wechsel den Befehl wiederholen. Mit `sudo /opt/happy-codex/happy portainer off` die Route entfernen. Der Tunnel bleibt verfügbar.
+
+Für Verwaltung im Portainer-Editor alternativ **Stacks → Add stack → Upload** verwenden und happy-portainer.yaml mit der einzigen Pflichtvariable HAPPY_DOMAIN bereitstellen. Docker Standalone verwenden und nur einen Installationsweg wählen. In **Containers → dashboard → Console** als node mit /bin/sh den Schlüssel mit `cat /home/node/admin.key` auslesen. Danach die Dienste im Leitstand unter **Konten** anmelden und unter **Agenten** koppeln.
 
 ## 5. Betrieb
 
@@ -111,7 +125,7 @@ Vor Updates die Dienste stoppen und die Konfiguration sowie die Projektvolumes v
 Für eigene Builds im Repository die folgenden Befehle ausführen und danach happy-prebuilt.yaml auf demselben Docker-Host mit HAPPY_DOMAIN verwenden. Die Standardlimits je Agent und Runner sind 2 CPUs und 4 GiB, einstellbar über AGENT_CPUS und AGENT_RAM.
 
 ```bash
-docker build -t local/happy-agent:variant-d agent
+docker build -t local/happy-agent:providers agent
 docker build -t local/happy-relay:1.1.11 relay
 ```
 

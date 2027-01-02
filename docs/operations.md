@@ -128,3 +128,18 @@ Bei unerwarteten Rechten, falschem Konto oder ausbleibender Verbindung keine Job
 Neue Einreihungen beenden, lokale Jobs abschließen oder abbrechen, ausstehende Boat-Anfragen zurückziehen und die zugehörigen VMs beim Anbieter prüfen. Den optionalen [Backup-Timer](../backup/README.md) vor einem Rollback kontrolliert deaktivieren. Getestete Patches sichern. Im Wartungsfenster nur den optionalen Worker stoppen und die vorher gesicherte Compose-Datei, Steuerdatei, Umgebungsdatei und passenden Images unter demselben Projektnamen erneut bereitstellen. Die Zusatzdateien weglassen, gesonderte Zugänge zurückziehen und keine Projektvolumes löschen. Die alte Version kennt die neuen Warteschlangeninformationen nicht. Vor einem erneuten Upgrade auf verbliebene wartende Aufträge prüfen. Für den Ausfalltest einen isolierten Ersatzhost verwenden. Eine neue Verbindung, einen Neustart und das Zusammenspiel mit echten Diensten separat freigeben und nachweisen.
 
 `bash tests/check.sh` prüft gerenderte Quellen, Compose-Konfigurationen, HTTP-Authentisierung, synthetische Runner-Antworten, Warteschlangen, Git-Patches, Überlauf und PR-Auswertung. `bash tests/backup.sh` prüft verschlüsselte Archive mit einem Docker-Dummy. Es erfolgen keine Anbieteranfragen. Der Test ersetzt die Codex-Ausführung und die GitHub-/Boat-Antworten durch Testdaten. Ein produktiver Modelllauf, ein echtes Deployment, ein Hostneustart und ein Datenbankstart nach Wiederherstellung sind zusätzliche Betriebsprüfungen.
+
+### Regressionen im Quellcode prüfen
+
+Bei gekürzten Diffs der generierten Dateien die folgenden Quellen und Tests gemeinsam prüfen. `bash tests/check.sh` rendert erneut und vergleicht die Prüfsummen mit dem Stand vor dem Lauf.
+
+| Akzeptanzkriterium | Quelle | Regressionstest |
+| --- | --- | --- |
+| Eine fehlende Boat-VM gibt die lokale Reservierung und die wartende Nachricht erst nach Ablauf und vollständiger Liste frei. | `dashboard/boat.mjs` | `tests/overflow.mjs` |
+| Abweichende Großschreibung in GitHub-Antworten ist zulässig. Ein anderes Repository oder eine geänderte Projekt-ID sperrt den Lauf. | `dashboard/discover.mjs`, `dashboard/review.mjs`, `dashboard/cycle.mjs` | `tests/discover.mjs`, `tests/review.mjs`, `tests/cycle.mjs` |
+| Ein fremdes Journal bleibt auch bei `stopped` bytegleich und sperrt den Start. | `dashboard/cycle.mjs` | `tests/cycle.mjs` (`stopped foreign journal`) |
+| Beschädigtes JSON bleibt erhalten. Nach Wiederherstellung einer gültigen aktiven Kopie wartet der Lauf pausiert auf Bestätigung. | `dashboard/progress.mjs`, `dashboard/cycle.mjs` | `tests/cycle.mjs` (`corrupted journals`) |
+| Im kombinierten GitHub-Status haben `error` und `failure` auch über Seitengrenzen Vorrang vor `pending`. Widersprüche sperren. | `dashboard/review.mjs` | `tests/review.mjs` (`combined status`) |
+| Doppelte oder fehlerhafte Runner gelten in CLI und Anzeige als unbekannt und erhalten keinen Projektauftrag. | `agent/bridge.mjs`, `dashboard/runners.mjs` | `tests/connections.mjs` |
+| Ungültige Eingaben liefern HTTP 400 mit `{}` ohne Weiterleitung. | `worker/broker.mjs` | `tests/broker.mjs` (`invalid payloads`) |
+| Die synthetische Kennung fehlt im JSON-Rohtext, ist nach dem Dekodieren exakt gleich und wird abgewiesen. Eine harmlose gleich kodierte Eingabe passiert den Broker. | `worker/broker.mjs` | `tests/broker.mjs` (`JSON escapes`) |

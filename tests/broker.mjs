@@ -121,14 +121,36 @@ test('deny other hosts, methods, targets, tokens, encodings and invalid payloads
     }
     await denied({headers:{'content-type':'text/plain'}},415)
     await denied({headers:{'content-encoding':'gzip'}},415)
-    for(const body of ['{','null','{}',input.replace('true','false'),input.replace('Hello',apiKey),
-      input.replace('Hello',auth.token),input.replace('Hello','\\u00'+auth.token.charCodeAt(0).toString(16)+auth.token.slice(1))]){
+    for(const body of ['{','null','{}',input.replace('true','false'),input.replace('Hello',apiKey),input.replace('Hello',auth.token)]){
       const response=await call(auth,{body})
       assert.equal(response.status,400)
       assert.equal(response.text,'{}')
     }
   })
   assert.equal(requests.length,0)
+})
+
+test('JSON escapes hide the raw identifier but decode exactly before broker rejection',async t=>{
+  const {requests}=await fake(t)
+  function escaped(value){
+    // Escaping only a leading digit still leaves the raw value at the end of its escape.
+    const encoded=value.replace(/./g,char=>'\\u'+char.charCodeAt(0).toString(16).padStart(4,'0'))
+    const body=input.replace('Hello',encoded)
+    assert.equal(JSON.parse(body).input,value)
+    assert.equal(body.includes(value),false)
+    return body
+  }
+  for(const first of '0123456789abcdef')escaped(first+'a'.repeat(63))
+  await run(async auth=>{
+    for(const value of [apiKey,auth.token]){
+      const response=await call(auth,{body:escaped(value)})
+      assert.equal(response.status,400)
+      assert.equal(response.text,'{}')
+    }
+    assert.equal(requests.length,0)
+    assert.equal((await call(auth,{body:escaped('ordinary-input')})).status,200)
+    assert.equal(requests.length,1)
+  })
 })
 
 test('request and response sizes, per-invocation quota and configuration caps',async t=>{

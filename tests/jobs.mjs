@@ -123,3 +123,12 @@ test('synthetic model credential or temporary broker access cannot be handed off
     assert.equal(calls,kind==='prompt'?0:1);assert.deepEqual(fs.readdirSync(root),[])
   }
 })
+
+test('bounded credential scanning preserves suffix detection on long hyphenated names',async()=>{
+  const {sensitive}=await import('../dashboard/safety.mjs')
+  const label='a-'.repeat(8000)
+  const start=performance.now()
+  assert.equal(sensitive(label+'description'),false)
+  for(const suffix of ['token','api-key','api_key','password','secret'])assert.equal(sensitive(label+suffix+'=synthetic-test-value'),true)
+  assert.ok(performance.now()-start<500,'unexpected rescanning of the same prefix')
+})

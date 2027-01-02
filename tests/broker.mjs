@@ -124,7 +124,7 @@ test('deny other hosts, methods, targets, tokens, encodings and invalid payloads
     for(const body of ['{','null','{}',input.replace('true','false'),input.replace('Hello',apiKey),
       input.replace('Hello',auth.token),input.replace('Hello','\\u00'+auth.token.charCodeAt(0).toString(16)+auth.token.slice(1))]){
       const response=await call(auth,{body})
-      assert.equal(response.status,502)
+      assert.equal(response.status,400)
       assert.equal(response.text,'{}')
     }
   })
@@ -229,4 +229,20 @@ test('callback failure, external cancellation and deadline revoke listener and o
     await closed
     await assert.rejects(request(auth),{code:'ECONNREFUSED'})
   }
+})
+
+test('accept lone CR and split CRLF events without splitting multiline JSON at a single newline',async t=>{
+  const endings=['\r','\r\n','\n']
+  await fake(t,(res,n)=>{
+    const newline=endings[n-1]
+    res.writeHead(200,{'content-type':'text/event-stream'})
+    res.write('data: {"type":"response.completed",'+newline[0])
+    setImmediate(()=>res.end(newline.slice(1)+'data: "response":{"status":"completed"}}'+newline+newline))
+  })
+  await run(async auth=>{
+    for(const _ of endings){
+      const output=await call(auth)
+      assert.equal(output.status,200);assert.match(output.text,/response\.completed/)
+    }
+  })
 })

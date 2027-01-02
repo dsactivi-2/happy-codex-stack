@@ -7,7 +7,7 @@ export function source(path){
 // Defense in depth. Unknown credentials cannot be reliably identified by pattern.
 export function sensitive(text,keys=[]){
   if(typeof text!=='string')return true
-  if(/(?:\bsk-(?:proj-|svcacct-)?[\w-]{15,}|\b(?:gh[pousr]_|github_pat_)[\w-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[^\s]{8,}|\b(?:[\w-]*(?:api[_-]?key|token|password|secret))\s*[:=]\s*["']?[A-Za-z0-9+/_.=-]{8,})/i.test(text))return true
+  if(/(?:\bsk-(?:proj-|svcacct-)?[\w-]{15,}|\b(?:gh[pousr]_|github_pat_)[\w-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[^\s]{8,}|(?:api[_-]?key|token|password|secret)\s*[:=]\s*["']?[A-Za-z0-9+/_.=-]{8,})/i.test(text))return true
   return keys.some(key=>typeof key==='string'&&key&&[key,Buffer.from(key).toString('base64'),Buffer.from(key).toString('hex'),encodeURIComponent(key)].some(value=>text.includes(value)))
 }
 export function diagnosis(value){

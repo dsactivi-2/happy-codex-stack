@@ -54,7 +54,7 @@ function draw(){
   const runners=state.hub.runners||[]
   $('#runners').replaceChildren(...runners.map(r=>{
     const card=el('div','','metric')
-    card.append(el('strong',r.id==='build'?'Build':'Test'),el('small',r.host||'Noch kein Rechner'),badge(r.status==='connected','Verbunden','Getrennt'))
+    card.append(el('strong',r.id==='build'?'Build':'Test'),el('small',r.host||'Noch kein Rechner'),badge(r.status==='connected','Verbunden',r.status==='disconnected'?'Getrennt':'Unbekannt'))
     return card
   }))
   if(!runners.length)$('#runners').append(el('small','Warte auf die Zentrale …'))

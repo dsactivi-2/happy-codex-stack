@@ -1,6 +1,7 @@
 """Verify actual Compose interpolation without creating containers."""
 import json
 import os
+import runpy
 import subprocess
 from pathlib import Path
 
@@ -12,6 +13,7 @@ def check(script, filename, source):
     assert body in (expected, expected.replace("$", "$$")), source
 
 
+backup = runpy.run_path('backup/backup.py')
 for variant in ('happy-prebuilt.yaml', 'happy-portainer.yaml'):
     command = ['docker', 'compose', '-f', variant, '-f', 'operations.yaml', '-f', 'telemetry.yaml',
                'config', '--format', 'json']
@@ -20,6 +22,16 @@ for variant in ('happy-prebuilt.yaml', 'happy-portainer.yaml'):
                                                              'JOB_REQUIRED_CHECKS': '["Tests (API, UI)","build"]'}))
     services = config['services']
     assert len(services) == 10
+    assert set(services) == backup['SERVICES'] | {'jobs'}
+    assert set(config['volumes']) == set(backup['VOLUMES']) | {'joblink'}
+    assert config['networks']['management']['internal'] is True
+    assert [name for name, svc in services.items() if 'management' in svc['networks']] == ['caddy']
+    assert 'happy-portainer' in services['caddy']['environment']['NO_PROXY'].split(',')
+    assert any(v['source'] == 'caddyconfig' and v['target'] == '/config' for v in services['caddy']['volumes'])
+    assert any(v['source'] == 'home0' and v['target'] == '/home/node' for v in services['hub']['volumes'])
+    check(services['caddy']['command'][0], '/etc/caddy/Caddyfile', 'scripts/Caddyfile')
+    assert 'import /config/portainer/*.caddy' in Path('scripts/Caddyfile').read_text()
+    assert 'runners.mjs' in services['dashboard']['command'][0]
     for service in services.values():
         assert service['logging']['driver'] == 'local'
         assert 'docker.sock' not in str(service.get('volumes', []))
@@ -47,4 +59,9 @@ for variant in ('happy-prebuilt.yaml', 'happy-portainer.yaml'):
                 check(script, prefix + source.name, source)
     check(jobs['command'][0], '/opt/dashboard/safety.mjs', 'dashboard/safety.mjs')
     if variant == 'happy-portainer.yaml':
-        check(services['hub']['command'][0], '/opt/bridge.mjs', 'agent/bridge.mjs')
+        for module in ('bridge.mjs', 'accounts.mjs', 'manage.mjs', 'pair.mjs', 'plugins.mjs', 'start.sh'):
+            check(services['hub']['command'][0], '/opt/' + module, 'agent/' + module)
+        assert 'ln -sf /opt/manage.mjs /usr/local/bin/manage' in services['hub']['command'][0]
+    else:
+        assert services['hub']['image'] == 'local/happy-agent:providers'
+        assert 'pair.mjs accounts.mjs bridge.mjs' in Path('agent/Dockerfile').read_text()

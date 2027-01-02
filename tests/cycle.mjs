@@ -296,3 +296,11 @@ test('even a stopped foreign journal cannot be replaced by a new start',async t=
     assert.equal(fs.readFileSync(file,'utf8'),saved);assert.equal(ctx.reads,reads)
   }
 })
+
+test('rejected issue text does not consume a queue slot or displace an eligible issue',async t=>{
+  const ctx=setup(t);ctx.ready=false
+  ctx.issues=[item(1,{body:'x'.repeat(24001)}),item(2,{body:'fixture-read'}),...Array.from({length:10},(_,i)=>item(i+3))]
+  const app=ctx.create();await app.action(start);const s=await ctx.step(app)
+  assert.deepEqual(s.jobs.map(j=>j.issue),[3,4,5,6,7,8,9,10,11,12])
+  assert.ok(s.cycle.items.slice(0,2).every(i=>i.stage==='attention'));assert.equal(s.cycle.used,0)
+})

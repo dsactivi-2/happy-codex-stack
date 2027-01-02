@@ -47,7 +47,7 @@ services:
         // Defense in depth. Unknown credentials cannot be reliably identified by pattern.
         export function sensitive(text,keys=[]){
           if(typeof text!=='string')return true
-          if(/(?:\bsk-(?:proj-|svcacct-)?[\w-]{15,}|\b(?:gh[pousr]_|github_pat_)[\w-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[^\s]{8,}|\b(?:[\w-]*(?:api[_-]?key|token|password|secret))\s*[:=]\s*["']?[A-Za-z0-9+/_.=-]{8,})/i.test(text))return true
+          if(/(?:\bsk-(?:proj-|svcacct-)?[\w-]{15,}|\b(?:gh[pousr]_|github_pat_)[\w-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[^\s]{8,}|(?:api[_-]?key|token|password|secret)\s*[:=]\s*["']?[A-Za-z0-9+/_.=-]{8,})/i.test(text))return true
           return keys.some(key=>typeof key==='string'&&key&&[key,Buffer.from(key).toString('base64'),Buffer.from(key).toString('hex'),encodeURIComponent(key)].some(value=>text.includes(value)))
         }
         export function diagnosis(value){
@@ -131,14 +131,20 @@ services:
           if(upstream.statusCode!==200||!/^text\/event-stream(?:\s*;|$$)/i.test(upstream.headers['content-type']||'')||
             upstream.headers['content-encoding'])throw Error()
           const decoder=new TextDecoder('utf-8',{fatal:true})
-          let pending='',size=0,completed=false
+          let pending='',size=0,completed=false,afterCR=false
           for await(const chunk of upstream){
             size+=chunk.length
             if(size>limit)throw Error()
-            const frames=(pending+decoder.decode(chunk,{stream:true})).split(/\r?\n\r?\n/)
+            // Normalize CR immediately. A following LF belongs to that same newline,
+            // even if the two bytes arrive in separate HTTP chunks.
+            let part=decoder.decode(chunk,{stream:true})
+            if(!part)continue
+            if(afterCR&&part.startsWith('\n'))part=part.slice(1)
+            afterCR=part.endsWith('\r')
+            const frames=(pending+part.replace(/\r\n?/g,'\n')).split('\n\n')
             pending=frames.pop()
             for(const frame of frames){
-              const data=frame.split(/\r?\n/).filter(line=>line.startsWith('data:')).map(line=>line.slice(5)).join('\n').trim()
+              const data=frame.split('\n').filter(line=>line.startsWith('data:')).map(line=>line.slice(5)).join('\n').trim()
               if(!data||data==='[DONE]')continue
               const event=JSON.parse(data)
               if(typeof event?.type!=='string'||!/^response\.[a-z0-9_.-]+$$/.test(event.type)||
@@ -177,9 +183,9 @@ services:
             const client=new AbortController()
             const current=AbortSignal.any([client.signal,active])
             res.once('close',()=>client.abort())
-            let upstream
+            let upstream,body
             try{
-              const body=await readInput(req,bounds.maxRequestBytes,privateText)
+              try{body=await readInput(req,bounds.maxRequestBytes,privateText)}catch{return fail(res,400)}
               if(body===null)return fail(res,413)
               current.throwIfAborted()
               upstream=await post(body,apiKey,current)

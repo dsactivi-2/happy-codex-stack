@@ -69,14 +69,20 @@ async function stream(upstream,res,limit,privateText,signal){
   if(upstream.statusCode!==200||!/^text\/event-stream(?:\s*;|$)/i.test(upstream.headers['content-type']||'')||
     upstream.headers['content-encoding'])throw Error()
   const decoder=new TextDecoder('utf-8',{fatal:true})
-  let pending='',size=0,completed=false
+  let pending='',size=0,completed=false,afterCR=false
   for await(const chunk of upstream){
     size+=chunk.length
     if(size>limit)throw Error()
-    const frames=(pending+decoder.decode(chunk,{stream:true})).split(/\r?\n\r?\n/)
+    // Normalize CR immediately. A following LF belongs to that same newline,
+    // even if the two bytes arrive in separate HTTP chunks.
+    let part=decoder.decode(chunk,{stream:true})
+    if(!part)continue
+    if(afterCR&&part.startsWith('\n'))part=part.slice(1)
+    afterCR=part.endsWith('\r')
+    const frames=(pending+part.replace(/\r\n?/g,'\n')).split('\n\n')
     pending=frames.pop()
     for(const frame of frames){
-      const data=frame.split(/\r?\n/).filter(line=>line.startsWith('data:')).map(line=>line.slice(5)).join('\n').trim()
+      const data=frame.split('\n').filter(line=>line.startsWith('data:')).map(line=>line.slice(5)).join('\n').trim()
       if(!data||data==='[DONE]')continue
       const event=JSON.parse(data)
       if(typeof event?.type!=='string'||!/^response\.[a-z0-9_.-]+$/.test(event.type)||
@@ -115,9 +121,9 @@ export async function withModel({apiKey,signal,...settings},callback){
     const client=new AbortController()
     const current=AbortSignal.any([client.signal,active])
     res.once('close',()=>client.abort())
-    let upstream
+    let upstream,body
     try{
-      const body=await readInput(req,bounds.maxRequestBytes,privateText)
+      try{body=await readInput(req,bounds.maxRequestBytes,privateText)}catch{return fail(res,400)}
       if(body===null)return fail(res,413)
       current.throwIfAborted()
       upstream=await post(body,apiKey,current)

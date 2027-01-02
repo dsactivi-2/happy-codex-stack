@@ -40,6 +40,10 @@ done
 for file in stack/{compose.yaml,.env,happy} happy-codex_relaydata/_data/master.key happy-codex_admin/_data/{admin.key,boat.json} happy-codex_work5/_data/project; do
   printf 'synthetic-%s\n' "$file" > "$fixture/$file"
 done
+mkdir "$fixture/happy-codex_caddyconfig/_data/portainer"
+for item in home0/.happy-gateways.json caddyconfig/portainer/ui.caddy admin/project-run.json admin/operations.json; do
+  printf 'synthetic-%s\n' "$item" > "$fixture/happy-codex_${item%%/*}/_data/${item#*/}"
+done
 mkdir "$fixture/happy-codex_relaydata/_data/pglite"
 echo fixture > "$fixture/happy-codex_relaydata/_data/pglite/db"
 ln -s project "$fixture/happy-codex_work5/_data/link"
@@ -63,6 +67,9 @@ reject grep -aq synthetic "$first"
 run_backup test "$first"
 result=$fixture/scratch/restored
 run_backup restore "$first" --target "$result"
+for item in home0/.happy-gateways.json caddyconfig/portainer/ui.caddy admin/project-run.json admin/operations.json; do
+  cmp "$result/$item" "$fixture/happy-codex_${item%%/*}/_data/${item#*/}"
+done
 cmp "$result/config/.env" "$fixture/stack/.env"
 cmp "$result/admin/boat.json" "$fixture/happy-codex_admin/_data/boat.json"
 cmp "$result/relaydata/pglite/db" "$fixture/happy-codex_relaydata/_data/pglite/db"

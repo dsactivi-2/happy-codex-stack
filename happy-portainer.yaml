@@ -2202,9 +2202,12 @@ services:
           ensure(pr.state==='open'&&same(pr.base?.repo?.full_name,repo)&&text(title)&&validBody(body))
           ensure(text(head)&&/^[a-f0-9]{40}$$/.test(head)&&text(branch)&&(source===null||project(source?.full_name)))
           const issues=references(`$${title}\n$${body||''}\n$${branch}`,repo)
-          // A leading issue number (feature/12-title) or an explicit marker is a
-          // reference. Version suffixes (release-2024) and UUID fragments are not.
-          for(const m of branch.matchAll(/(?:^|\/)(\d+)(?=$$|[_.-])|(?:^|[\/_.-])(?:issues?|fix|gh|ticket|aufgabe)[\/_.-]?(\d+)(?=$$|[\/_.-])/gi))issues.add(Number(m[1]||m[2]))
+          // Keep explicit references even on release branches. A numeric segment
+          // immediately after release/ denotes a version, not an implicit issue.
+          for(const m of branch.matchAll(/(?:^|\/)(\d+)(?=$$|[_.-])|(?:^|[\/_.-])(?:issues?|fix|gh|ticket|aufgabe)[\/_.-]?(\d+)(?=$$|[\/_.-])/gi)){
+            if(m[1]&&/(?:^|\/)release$$/i.test(branch.slice(0,m.index)))continue
+            issues.add(Number(m[1]||m[2]))
+          }
           const [owner,name]=repo.split('/'),seen=new Set(),cursors=new Set()
           let after=null,total
           do {

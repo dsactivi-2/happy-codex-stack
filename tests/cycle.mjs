@@ -283,3 +283,16 @@ test('an unreadable queue leaves the project journal intact and blocks automatic
   fs.writeFileSync(ctx.options.root+'/operations.json','[');const blocked=ctx.create();assert.equal((await ctx.step(blocked)).cycle.status,'locked')
   await assert.rejects(blocked.action(start));assert.deepEqual(fs.readFileSync(file),before);assert.equal(ctx.runs.length,0)
 })
+
+test('even a stopped foreign journal cannot be replaced by a new start',async t=>{
+  const ctx=setup(t),file=ctx.options.root+'/project-run.json',original=ctx.create()
+  await original.action(start);await original.action({...start,op:'stop'})
+  const saved=fs.readFileSync(file,'utf8');assert.equal(JSON.parse(saved).status,'stopped')
+  const reads=ctx.reads
+  for(const scope of [{allowed:'team/other',repoId:53},{allowed:repo,repoId:53}]){
+    const changed=operations({...ctx.options,...scope})
+    const s=await ctx.step(changed);assert.equal(s.cycle.status,'locked');assert.match(s.cycle.notice,/Fremdes/)
+    await assert.rejects(changed.action({...start,repo:scope.allowed}),/Gespeicherten Lauf/)
+    assert.equal(fs.readFileSync(file,'utf8'),saved);assert.equal(ctx.reads,reads)
+  }
+})

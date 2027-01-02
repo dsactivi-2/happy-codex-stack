@@ -243,3 +243,14 @@ test('reject malformed inventory, PR drift, bad pagination and invalid repositor
   await assert.rejects(discover({repo:'owner/../else',github:()=>{calls++}}))
   assert.equal(calls,0)
 })
+
+test('release version segments do not reserve tickets but explicit issue references still count',async()=>{
+  const rows=[17,18,19,1109,2024].map(n=>issue(n))
+  const pulls=[pr(300,'release/2024'),pr(301,'release/2024.1'),pr(302,'feat/1109-title'),
+    pr(303,'happy/issues/17-90123456-5678-4012-8234-901234567890'),
+    pr(304,'release/2024.1/issue-18'),{...pr(305,'Release/2024'),body:'Closes #19'}]
+  const {prs,issues}=await run(rows,{prs:pulls})
+  assert.deepEqual(prs.map(p=>p.issues),[[],[],[1109],[17],[18],[19]])
+  assert.equal(issues.find(i=>i.number===2024).reason,'')
+  assert.deepEqual(issues.filter(i=>i.prOnly).map(i=>i.number),[17,18,19,1109])
+})

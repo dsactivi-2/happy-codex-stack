@@ -84,6 +84,9 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
     mem_limit: 256m
     environment:
       STATE_DIR: /home/node
@@ -101,7 +104,9 @@ services:
     entrypoint: ["/bin/sh","-ec"]
     command:
       - |
-'''+block('cd /tmp\n'+''.join(writefile(f,'dashboard/'+f) for f in ['desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
+'''+block('cd /tmp\nsh -ec "$1"\n'+''.join(writefile(f,'dashboard/'+f) for f in ['operations.mjs','queue.mjs','review.mjs','health.mjs','runners.mjs','desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
+    # Keep both shell arguments below Linux's per-argument limit.
+    yaml+="      - dashboard\n      - |\n"+block(''.join(writefile(f,'dashboard/'+f) for f in ['progress.mjs','safety.mjs','graphify.mjs','discover.mjs','publish.mjs','cycle.mjs','source.mjs']),8)
     relay=read('scripts/relay.yaml')
     if prebuilt:
         relay='''  happy:
@@ -153,3 +158,55 @@ Path('happy-portainer.yaml').write_text(main)
 Path('happy-prebuilt.yaml').write_text(render(True))
 Path('install.sh').write_text(read('scripts/installer.in').replace('@@STACK@@',main))
 Path('install.sh').chmod(0o755)
+
+# The optional worker receives only its own project, short-lived filesystem and socket.
+worker = """# Optional override. Use with either generated compose file.
+services:
+  dashboard:
+    image: node:24-bookworm
+    environment:
+      JOB_REPOSITORY_ID: "${JOB_REPOSITORY_ID:-}"
+      JOB_REQUIRED_CHECKS: "${JOB_REQUIRED_CHECKS:-}"
+      JOB_PROJECT: "${JOB_PROJECT:?Select a project}"
+      OVERFLOW_PROJECT: "${OVERFLOW_PROJECT:-}"
+    secrets: [github-read]
+    volumes: ["joblink:/jobs:ro"]
+  jobs:
+    image: node:24-bookworm
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
+    cpus: 2
+    mem_limit: 3g
+    pids_limit: 256
+    networks: [jobs]
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      JOB_PROJECT: "${JOB_PROJECT:?Select a project}"
+      JOB_TEST: "${JOB_TEST:-npm}"
+    secrets: [codex-key]
+    volumes: ["joblink:/control"]
+    tmpfs: ["/scratch:mode=0711,size=1024m", "/tmp:mode=1777,size=256m"]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+""" + block("""umask 022
+mkdir -p /opt/worker /opt/dashboard
+if [ ! -e /opt/ready ]; then
+  npm install -g --ignore-scripts @openai/codex@0.180.0
+  touch /opt/ready
+fi
+""" + writefile('/opt/dashboard/safety.mjs','dashboard/safety.mjs') + ''.join(writefile('/opt/worker/'+f,'worker/'+f) for f in ['broker.mjs','jobs.mjs','server.mjs']) + 'exec node /opt/worker/server.mjs', 8) + """networks:
+  jobs: {}
+volumes:
+  joblink: {}
+secrets:
+  github-read:
+    file: /etc/happy-operations/github-read
+  codex-key:
+    file: /etc/happy-operations/codex-key
+"""
+Path('operations.yaml').write_text(worker)

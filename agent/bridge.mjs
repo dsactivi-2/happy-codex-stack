@@ -30,7 +30,7 @@ if(role==='runner'){
     // Separate private mount per runner. Only forward the runner upgrade route.
     let config='[settings]\nhappy_integration = true\n[runners]\ndefault = "local"\n'
     for(const id of runnerIds){
-      const path='/join-'+id
+      const path=(process.env.BRIDGE_ONLY?bridge+'/join-':'/join-')+id
       if(!fs.existsSync(path+'/token')){
         fs.writeFileSync(path+'/tmp',randomBytes(32).toString('base64url'),{mode:0o600})
         fs.renameSync(path+'/tmp',path+'/token')
@@ -102,13 +102,39 @@ async function catalog(){
   return modes
 }
 function valid(x){if(!x)throw Error('Ungültige Eingabe')}
+// Use the same unambiguous inventory for status, visual selection and dispatch.
+function inventory(rows){
+  return runnerIds.map(id=>{
+    const matches=Array.isArray(rows)?rows.filter(r=>r?.id===id):[]
+    const runner=matches.length===1?matches[0]:null
+    if(!['connected','disconnected'].includes(runner?.status))return {id,status:'unknown'}
+    return {id,status:runner.status,host:runner.machine?.hostname,platform:runner.machine?.platform}
+  })
+}
 async function action(b){
+  if(b.action==='runners'||b.action==='connections'){
+    valid(role==='hub')
+    // Do not consult the workspace, catalog, login file or message APIs here.
+    const [list,pair]=await Promise.all([
+      call('runners').catch(()=>null),
+      b.action==='connections'?call('integrations/happy').catch(()=>null):null
+    ])
+    const result={}
+    for(const {id,status} of inventory(list?.runners)){
+      result[id]=status==='connected'?true:status==='disconnected'?false:null
+    }
+    if(b.action==='connections'){
+      const state=pair?.integration?.status
+      result.paired=state==='connected'?true:['disconnected','unpaired','pending','disabled','stopped'].includes(state)?false:null
+    }
+    return result
+  }
   if(b.action==='account')return login.handle(b)
   if(b.action==='plugins')return plugins(call,b)
   if(b.action==='state'){
     const [{integration},{workspaces},{runners},modes]=await Promise.all([call('integrations/happy'),call('workspaces'),call('runners'),catalog()])
     return {status:integration.status,memory:metrics(),login:await login.handle({provider:'codex',op:'status'}).then(s=>s.linked).catch(()=>fs.existsSync(home+'/.codex/auth.json')),modes,
-      runners:runners.map(({id,status,machine})=>({id,status,host:machine?.hostname,platform:machine?.platform})),
+      runners:role==='hub'?inventory(runners):[],
       projects:workspaces.filter(w=>w.status==='active'&&!w.botId).map(w=>({
         id:w.id,name:w.name,runner:w.compute?.runnerId,init:w.initialization?.status,
         sessions:(w.agents||[]).filter(a=>!a.archivedAt&&a.userVisible).map(({id,title,status})=>({id,title,status}))
@@ -120,6 +146,7 @@ async function action(b){
   }
   if(b.action==='project'){
     valid(!b.runner||(role==='hub'&&runnerIds.includes(b.runner)))
+    if(b.runner)valid((await action({action:'runners'}))[b.runner]===true)
     const place=b.runner?{runnerId:b.runner}:{}
     if(b.repo){
       valid(typeof b.repo==='string'&&/^[\w-]{1,39}\/[\w.-]{1,100}$/.test(b.repo)&&!b.repo.includes('..')&&!b.repo.endsWith('/.'))

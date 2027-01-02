@@ -1,0 +1,20 @@
+[Unit]
+Description=Happy Codex Cold-Backup mit isoliertem Wiederherstellungstest
+After=docker.service
+ConditionPathExists=/etc/happy-backup/allow-stop
+RequiresMountsFor=/mnt/happy-backup
+AssertPathIsMountPoint=/mnt/happy-backup
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=HOME=/var/lib/happy-backup
+Environment=PATH=/usr/bin:/bin
+ExecStart=/usr/bin/python3 -I /usr/local/lib/happy-backup/backup.py --key /etc/happy-backup/backup.key --scratch /var/lib/happy-backup create --store /mnt/happy-backup --keep 7 --allow-stop
+TimeoutStartSec=infinity
+TimeoutStopSec=5min
+KillMode=mixed
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/mnt/happy-backup /var/lib/happy-backup

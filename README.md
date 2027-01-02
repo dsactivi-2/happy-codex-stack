@@ -2,6 +2,8 @@
 
 Variante D verbindet drei unabhängige Codex-Container mit einer Happy-Zentrale und zwei zusätzlichen Compute-Runnern auf einem Docker-Host. Alle sechs Dienste haben eigene Home- und Arbeitsvolumes. Caddy stellt Happy Web und die zentrale Verwaltung mit automatischem HTTPS unter einer Domain bereit.
 
+**Neu im Leitstand** · [Betrieb, Live-Messwerte und Issue-Aufträge](docs/operations.md) trennt die Prüfung beider Runner von Chat und Kopplung. Der optionale Worker verarbeitet einzeln ausgewählte Issues oder nach ausdrücklichem Start [alle geeigneten offenen und neu eingehenden Issues](docs/operations.md#alle-geeigneten-offenen-issues) eines freigegebenen Projekts. Die [PR-Übergabe](docs/publish.md) erfordert eine gesonderte Schreibfreigabe. Sonst bleibt das Ergebnis ein lokaler Patch. [GitHub und Graphify](docs/review.md) unterstützen die manuelle PR-Entscheidung. [Verschlüsselte Backups](backup/README.md), externe Telemetrie, der Worker und der kostenpflichtige Cloud-Überlauf sind separat zu aktivieren. Ein normales Update registriert keinen Shared-Rechner.
+
 ## 1. Installation
 
 Auf einem dedizierten Linux-Server mit amd64 oder arm64 den DNS-Namen auf die öffentliche IP zeigen lassen. AAAA nur mit funktionierendem IPv6 setzen. TCP 80 und 443 müssen frei und von außen erreichbar sein. UDP 443 ist für HTTP/3 optional. DNS, Firewall und Router bleiben unverändert.
@@ -110,6 +112,7 @@ Für Verwaltung im Portainer-Editor alternativ **Stacks → Add stack → Upload
 
 ```bash
 sudo /opt/happy-codex/happy status
+sudo /opt/happy-codex/happy runners
 sudo /opt/happy-codex/happy logs caddy
 sudo /opt/happy-codex/happy logs happy
 sudo /opt/happy-codex/happy logs hub

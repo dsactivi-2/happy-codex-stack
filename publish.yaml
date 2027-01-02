@@ -1,0 +1,11 @@
+# Optional, only alongside operations.yaml. No write credential or repository
+# access is ever mounted on the jobs service. Still requires a UI confirmation.
+services:
+  dashboard:
+    environment:
+      PUBLISH_PROJECT: "${PUBLISH_PROJECT:?Confirm the exact project}"
+      PUBLISH_REPOSITORY_ID: "${PUBLISH_REPOSITORY_ID:?Confirm the numeric repository ID}"
+    secrets: [github-publish]
+secrets:
+  github-publish:
+    file: /etc/happy-operations/github-publish

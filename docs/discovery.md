@@ -31,7 +31,14 @@ Steht bei `#16` zusätzlich `blocked` oder `blockiert` als eigenes Label oder ei
 
 Jede Zuweisung und jede GitHub-Sperre verhindert eine Übernahme. Das gilt auch bei Hinweisen wie `in progress`, `in Arbeit`, `needs decision`, `Entscheidung offen`, `on hold`, `verschoben` oder `do not start` in Labels, Titel oder Beschreibung.
 
-Entwürfe und PRs aus Forks zählen als offene PRs. Die Zuordnung berücksichtigt `closingIssuesReferences`, Verweise in Titel und Beschreibung in beiden Richtungen sowie Branches wie `fix/issue-12-login`, `feature/12-login` und `happy/issues/12-<UUID>`. Zahlen in `release-2024`, unmittelbar nach `release/` wie in `release/2024` oder `release/2024.1` sowie innerhalb einer UUID erzeugen keine Zuordnung. Ein ausdrücklicher Verweis wie `issue-18` im weiteren Branch-Pfad oder `Closes #19` im PR bleibt wirksam. Auch ein bloßer Querverweis kann vorsorglich sperren. `prOnly` ist nur dann wahr, wenn außer einem offenen PR keine Sperre vorliegt. Für eine Korrektur muss der Aufrufer zusätzlich die Identität des eigenen PR, Repository, Branch und aktuellen Commit prüfen.
+Entwürfe und PRs aus Forks zählen als offene PRs. Die Zuordnung berücksichtigt `closingIssuesReferences`, Verweise in Titel und Beschreibung in beiden Richtungen und zwei eindeutige Branch-Formate.
+
+- Ein ausdrücklicher Marker wie `#20`, `gh-18`, `issue/21`, `ticket-26` oder `aufgabe-27` darf auch in einem längeren Pfad stehen. `happy/issues/17-<UUID>` verweist nur auf Issue 17. `release/2024.1/issue-18` verweist nur auf Issue 18.
+- Ohne Marker muss der gesamte Branch dem Muster `Typ/Nummer-Beschreibung` entsprechen. Unterstützt werden `feat`, `feature`, `fix`, `bugfix`, `hotfix`, `refactor` und `topic`. Die Beschreibung beginnt mit einem Buchstaben und besteht aus Buchstaben, Ziffern und durch Bindestriche getrennten Wörtern. Beispiele sind `feat/1109-issue-automation` und `feature/12-login`.
+
+Reine Zahlen, beliebige Zahlensegmente, Punktversionen und numerische Datumsangaben erzeugen keine Zuordnung. Das gilt auch für `feature/2024`, `release/2024.1`, `misc/123/login`, `feature/2024-01-15` und `topic/fix16`. Bei anderen Namenskonventionen im PR einen ausdrücklichen Verweis wie `Closes #19` verwenden.
+
+Auch ein bloßer Querverweis kann vorsorglich sperren. `prOnly` ist nur dann wahr, wenn außer einem offenen PR keine Sperre vorliegt. Für eine Korrektur muss der Aufrufer zusätzlich die Identität des eigenen PR, Repository, Branch und aktuellen Commit prüfen.
 
 Die Textsuche arbeitet mit deutschen und englischen Schlüsselwörtern. Sie kann freie Formulierungen übersehen oder zitierte Hinweise als Sperre werten. Kommentare und Projektboard-Spalten werden nicht ausgewertet. Verbindliche Sperren daher in GitHub durch Zuweisungen, eindeutige Labels oder native Abhängigkeiten festhalten.
 

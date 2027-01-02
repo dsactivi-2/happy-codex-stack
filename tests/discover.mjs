@@ -198,7 +198,7 @@ test('conflicting observations invalidate every dependent regardless of scan ord
 
 test('ignore release suffixes and UUID fragments but recognize issue branches and explicit markers',async()=>{
   const branches=['release-2024','happy/issues/17-90123456-5678-4012-8234-901234567890',
-    'feature/12-title','topic/gh-13','bugfix-ticket14','fix/issue-15-title','topic/fix16']
+    'feature/12-title','topic/gh-13','bugfix-ticket14','fix/issue-15-title','topic/issue16']
   const rows=[12,13,14,15,16,17,2024,5678,4012,8234,90123456].map(n=>issue(n))
   const {prs,issues}=await run(rows,{prs:branches.map((branch,i)=>pr(100+i,branch))})
   assert.deepEqual(prs.map(p=>p.issues),[[],[17],[12],[13],[14],[15],[16]])
@@ -253,4 +253,24 @@ test('release version segments do not reserve tickets but explicit issue referen
   assert.deepEqual(prs.map(p=>p.issues),[[],[],[1109],[17],[18],[19]])
   assert.equal(issues.find(i=>i.number===2024).reason,'')
   assert.deepEqual(issues.filter(i=>i.prOnly).map(i=>i.number),[17,18,19,1109])
+})
+
+test('bare numbers, version and date segments never create implicit issue links',async()=>{
+  const branches=['2024','123-login','feature/2024','fix/123','topic/fix16','release/2024','release/2024.1',
+    'release/2024-title','any/2024/other','any/123/other','any/123-title','folder/feat/123-login',
+    'feat/2024.1','feature/12.3.4','fix/2.0','feature/2024-01-15','feat/123-456',
+    'feat/123-','feature/123-login/2024','misc/issue-12.3','topic/gh-12.3','misc/#12.3']
+  const {prs,issues}=await run([2,12,123,2024].map(n=>issue(n)),{prs:branches.map((branch,i)=>pr(500+i,branch))})
+  assert.deepEqual(prs.filter(p=>p.issues.length).map(p=>p.branch),[])
+  assert.ok(issues.every(i=>!i.reason&&!i.prOnly))
+})
+
+test('typed descriptive branches and explicit numeric GitHub issue markers remain linked',async()=>{
+  const cases=[['feat/1109-issue-automation',1109],['feature/12-login',12],['fix/13-login',13],
+    ['bugfix/14-api-v2',14],['hotfix/15-login',15],['topic/16-ui',16],['happy/issues/17-90123456-5678-4012-8234-901234567890',17],
+    ['gh-18',18],['topic/GH-19',19],['#20',20],['issue/21',21],['refs/issues/22',22],['feat/#23-login',23],
+    ['release/2024.1/issue-24',24],['feature/2024/gh-25',25],['ticket-26',26],['aufgabe-27',27]]
+  const {prs,issues}=await run(cases.map(([,n])=>issue(n)),{prs:cases.map(([branch],i)=>pr(600+i,branch))})
+  assert.deepEqual(prs.map(p=>p.issues),cases.map(([,n])=>[n]))
+  assert.ok(issues.every(i=>i.prOnly))
 })

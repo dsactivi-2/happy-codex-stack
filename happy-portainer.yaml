@@ -2201,13 +2201,13 @@ services:
           const {number,title,body}=pr,head=pr.head?.sha,branch=pr.head?.ref,source=pr.head?.repo
           ensure(pr.state==='open'&&same(pr.base?.repo?.full_name,repo)&&text(title)&&validBody(body))
           ensure(text(head)&&/^[a-f0-9]{40}$$/.test(head)&&text(branch)&&(source===null||project(source?.full_name)))
-          const issues=references(`$${title}\n$${body||''}\n$${branch}`,repo)
-          // Keep explicit references even on release branches. A numeric segment
-          // immediately after release/ denotes a version, not an implicit issue.
-          for(const m of branch.matchAll(/(?:^|\/)(\d+)(?=$$|[_.-])|(?:^|[\/_.-])(?:issues?|fix|gh|ticket|aufgabe)[\/_.-]?(\d+)(?=$$|[\/_.-])/gi)){
-            if(m[1]&&/(?:^|\/)release$$/i.test(branch.slice(0,m.index)))continue
-            issues.add(Number(m[1]||m[2]))
-          }
+          const issues=references(`$${title}\n$${body||''}`,repo)
+          // Branches have their own grammar. Never run the free-text matcher on
+          // branch names: a dot in a version would look like a word boundary.
+          const typed=/^(?:feat|feature|fix|bugfix|hotfix|refactor|topic)\/([1-9]\d*)-\p{L}[\p{L}\p{N}]*(?:-[\p{L}\p{N}]+)*$$/iu.exec(branch)
+          if(typed)issues.add(Number(typed[1]))
+          const marker=/(?:^|[\/_.-])(?:#|(?:issues?|gh|ticket|aufgabe)[\/_.-]?#?)([1-9]\d*)(?=$$|[\/_-]|\.(?!\d))/gi
+          for(const m of branch.matchAll(marker))issues.add(Number(m[1]))
           const [owner,name]=repo.split('/'),seen=new Set(),cursors=new Set()
           let after=null,total
           do {

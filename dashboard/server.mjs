@@ -21,10 +21,10 @@ function bridge(node,body){
       res.on('data',chunk=>{s+=chunk;if(s.length>3000000)req.destroy(Error('limit'))})
       res.on('end',()=>{try{resolve(JSON.parse(s))}catch{reject(Error('invalid'))}})
     })
-    req.setTimeout(18000,()=>req.destroy(Error('Timeout'))).on('error',reject).end(JSON.stringify(body))
+    req.setTimeout(34000,()=>req.destroy(Error('Timeout'))).on('error',reject).end(JSON.stringify(body))
   })
 }
-const allowed=new Set(['plugins','pair','messages','new','send','abort','project'])
+const allowed=new Set(['account','plugins','pair','messages','new','send','abort','project'])
 http.createServer(async(req,res)=>{
   const json=(status,value)=>res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(value))
   res.setHeader('Cache-Control','no-store')

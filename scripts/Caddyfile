@@ -8,3 +8,5 @@
         reverse_proxy happy:3005
     }
 }
+
+import /config/portainer/*.caddy

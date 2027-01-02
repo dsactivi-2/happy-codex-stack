@@ -1,3 +1,4 @@
+import {app,full} from './graphify-fixture.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -24,8 +25,7 @@ function setup(t){
   const ctx={now:100000,issues:[item(1)],pr:null,base,remote,runs:[],posts:0,reads:0,blocked:false,conclusion:'failure',ready:true}
   const head=()=>remote('rev-parse',ctx.pr)
   const pull=()=>({number:300,title:'Issue #1',body:'Closes #1',state:'open',merged:false,base:{repo:project,ref:'main'},head:{repo:project,ref:ctx.pr,sha:head()}})
-  const output={title:'Graphify report',summary:'No findings.',text:null,annotations_count:0}
-  const analysis=()=>({id:1,name:'Graphify',head_sha:head(),app:{slug:'graphify'},status:'completed',conclusion:'success',output})
+  const analysis=()=>({id:1,name:'Graphify',head_sha:head(),app,status:'completed',conclusion:'success',output:ctx.report?.(head())||full(head())})
   const request=async(url,opts)=>{
     const {origin,pathname}=new URL(url);assert.equal(origin,'https://api.github.com');assert.equal(opts.redirect,'error')
     const resource=pathname.slice(('/repos/'+repo).length)

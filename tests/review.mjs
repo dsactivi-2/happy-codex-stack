@@ -1,11 +1,12 @@
+import {app,full} from './graphify-fixture.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {review} from '../dashboard/review.mjs'
 
 const repo='team/project', number=27, token='mock-access-only', head='a'.repeat(40)
 const input={repo,number}, base='/repos/'+repo, commit=base+'/commits/'+head
-const run={id:1,name:'Graphify',app:{slug:'graphify'},head_sha:head,status:'completed',conclusion:'success'}
-const zero={title:'Graphify report',summary:'No findings.',text:null,annotations_count:0}
+const run={id:1,name:'Graphify',app,head_sha:head,status:'completed',conclusion:'success'}
+const zero=full(head)
 const status={id:1,context:'build',state:'success'}
 const note={message:'Check this location',annotation_level:'notice'}
 const many=sample=>Array.from({length:101},(_,i)=>({...sample,id:i+1}))
@@ -144,5 +145,42 @@ test('fail closed for unavailable, inconsistent, incomplete or pending evidence'
     {threads:[{id:'x'}]},{runs:[{...run,name:token}]},{runs:[{...run,head_sha:'b'.repeat(40)}]},
     {runs:[{...run,status:'in_progress',conclusion:null}]},{runs:[{...run,conclusion:'skipped'}]}]){
     assert.equal((await simulate(cfg)).blocked,true)
+  }
+})
+
+test('clean full reports with high impact, instruction-file notice, static disclaimer and metadata are not fixes',async()=>{
+  for(const output of [full(head,{review:10,prefix:'**This PR changes instructions that AI tools follow.** It changes `AGENTS.md`. AI code review and coding tools read this file and follow what it says, so this change affects how those tools behave. Please review it carefully.'}),
+    full(head,{history:'**Since the last review:** 1 of 1 fixed, 0 open',body:'1 of 1 earlier findings resolved · ',advisory:true})]){
+    const r=await simulate({output});assert.equal(r.correctable,false);assert.equal(r.blocked,false)
+  }
+})
+
+test('a successful fix check, waiting review, impostor, conflicting counts or wrong head cannot release or trigger a job',async()=>{
+  const failed={...run,id:5,name:'Tests',app:{slug:'github-actions'},conclusion:'failure'}
+  for(const output of [
+    {...zero,title:'Fix check passed: 1 finding fixed · full review queued'},
+    {...zero,title:'New commits: review starts once pushes stop for 30 minutes'},
+    {...zero,summary:'No issues reported'},full('b'.repeat(40)),
+    full(head,{score:3,count:2,review:9,detailCount:0,history:'**Since the last review:** 0 of 2 fixed, 2 open',locations:'Fixture `src/unit.js:17`',body:'0 of 1 earlier findings resolved · '}),
+    full(head,{history:'**Since the last review:** 0 of 1 fixed, 1 open'}),
+    {...zero,text:zero.text+'\nCritical issue'}, {...zero,text:zero.text.replace('</details>','')},
+    {...zero,summary:'<!-- '+zero.summary+' -->'}, {...zero,summary:zero.summary+'\nUnexpected'},
+    {...zero,summary:zero.summary.replace('5/5','3/5')}, {...zero,text:zero.text.replace('no blocking issues','blocking issues')},
+    full(head,{score:4,count:1}),full(head,{score:4,count:1,locations:'Fixture `../bad.js:4`'})
+  ]){
+    const r=await simulate({output,runs:[run,failed]});assert.equal(r.blocked,true);assert.equal(r.correctable,false)
+  }
+  for(const other of [{slug:'fake',id:app.id},{slug:app.slug,id:4}]){
+    const r=await simulate({runs:[{...run,app:other}],detail:{app:other}});assert.equal(r.blocked,true);assert.equal(r.correctable,false)
+  }
+})
+
+test('only a consistent and located P2 can yield an allowlisted structured hint',async()=>{
+  const output=full(head,{score:4,count:1,locations:'Untrusted fixture description `src/parser.ts:42`.'})
+  const r=await simulate({output});assert.equal(r.blocked,true);assert.equal(r.correctable,true)
+  assert.deepEqual(r.hints,[{path:'src/parser.ts',line:42,category:'P2'}]);assert.ok(!JSON.stringify(r).includes('Untrusted'))
+  for(const path of ['.github/workflows/main.yml','../src/a.ts','src/a.ts\nextra','src/config.js','src/a.ts:123','src/note;.js']){
+    const bad=await simulate({output:full(head,{score:4,count:1,locations:'Fixture `'+path+':1`.'})})
+    assert.equal(bad.blocked,true);assert.equal(bad.correctable,false)
   }
 })

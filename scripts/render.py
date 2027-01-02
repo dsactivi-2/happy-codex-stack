@@ -103,7 +103,9 @@ services:
     entrypoint: ["/bin/sh","-ec"]
     command:
       - |
-'''+block('cd /tmp\n'+''.join(writefile(f,'dashboard/'+f) for f in ['operations.mjs','queue.mjs','review.mjs','health.mjs','runners.mjs','desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
+'''+block('cd /tmp\nsh -ec "$1"\n'+''.join(writefile(f,'dashboard/'+f) for f in ['operations.mjs','queue.mjs','review.mjs','health.mjs','runners.mjs','desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
+    # Keep both shell arguments below Linux's per-argument limit.
+    yaml+="      - dashboard\n      - |\n"+block(''.join(writefile(f,'dashboard/'+f) for f in ['discover.mjs','publish.mjs','cycle.mjs','source.mjs']),8)
     relay=read('scripts/relay.yaml')
     if prebuilt:
         relay='''  happy:
@@ -160,7 +162,9 @@ Path('install.sh').chmod(0o755)
 worker = """# Optional override. Use with either generated compose file.
 services:
   dashboard:
+    image: node:24-bookworm
     environment:
+      JOB_REPOSITORY_ID: "${JOB_REPOSITORY_ID:-}"
       JOB_PROJECT: "${JOB_PROJECT:?Select a project}"
       OVERFLOW_PROJECT: "${OVERFLOW_PROJECT:-}"
     secrets: [github-read]
@@ -181,7 +185,7 @@ services:
     environment:
       JOB_PROJECT: "${JOB_PROJECT:?Select a project}"
       JOB_TEST: "${JOB_TEST:-npm}"
-    secrets: [github-read, codex-key]
+    secrets: [codex-key]
     volumes: ["joblink:/control"]
     tmpfs: ["/scratch:mode=0711,size=1024m", "/tmp:mode=1777,size=256m"]
     entrypoint: ["/bin/sh", "-ec"]

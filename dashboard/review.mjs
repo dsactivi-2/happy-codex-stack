@@ -214,6 +214,12 @@ export async function review(input,options){
     if(end.threads)block('Review-Diskussionen sind ungelöst.')
     result.complete=end.head===start.head&&Object.keys(start).every(key=>start[key]===end[key])
     result.open=end.state==='OPEN'&&!end.isDraft
+    // Never feed review prose or check names into an automatic coding prompt.
+    const hardFinding='Hohe, kritische oder blockierende Meldung'
+    result.correctable=result.complete&&result.open&&!result.reviews&&!result.threads&&reports.length>0&&
+      result.graphify.every(s=>['Keine Befunde gemeldet',hardFinding].includes(s))&&
+      result.checks.every(c=>['success','failure'].includes(c.status))&&
+      (result.checks.some(c=>c.status==='failure')||result.graphify.includes(hardFinding))
     result.blocked=result.reasons.length>0
   } catch {
     block(error)

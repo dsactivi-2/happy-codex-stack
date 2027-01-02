@@ -30,7 +30,7 @@ test('manual issue → socket → isolated Codex stand-in → test → patch →
   fs.mkdirSync(scratch)
   let runs=0,checks=0
   const fake=async(file,args,options)=>{
-    if(file==='git'&&['fetch','checkout'].includes(args[0]))return
+    if(file==='git'&&['index-pack','checkout'].includes(args[0]))return
     if(file==='codex'){
       assert.match(options.input,/example\/demo #23/)
       fs.writeFileSync(options.cwd+'/demo','fixture');runs++;return
@@ -44,7 +44,7 @@ test('manual issue → socket → isolated Codex stand-in → test → patch →
     const job=JSON.parse(body)
     assert.deepEqual(Object.keys(job).sort(),['base','issue','repo','text'])
     assert.equal(job.base,runs?head:base)
-    const output=await execute(job,{allowed,root:scratch,apiKey:'fake',signal:AbortSignal.timeout(3000),run:fake})
+    const output=await execute(job,{allowed,root:scratch,apiKey:'fake',pack:Buffer.from('PACK'),signal:AbortSignal.timeout(3000),run:fake})
     res.end(JSON.stringify(output))
   }).listen(socket)
   await once(server,'listening');t.after(()=>server.close())

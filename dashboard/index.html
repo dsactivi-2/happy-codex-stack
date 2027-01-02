@@ -11,6 +11,12 @@
 <div class="row"><h1>Betrieb</h1><button id="sample">Neu messen</button></div>
 <div class="box"><div class="row"><strong id="fresh">Messung ausstehend</strong><small>Alle 10 Sekunden</small></div>
 <div id="signals" aria-live="polite"></div><p id="capacity"></p><p id="load"></p></div>
+<section class="box" id="projectCycle">
+<div class="row"><h2>Alle geeigneten offenen Issues</h2><em id="cycleState" class="off">Aus</em></div>
+<p>Den exakten Projektnamen unten eintragen. Der Lauf prüft auch neu eingehende Issues. Lokale Modellaufrufe können Kosten verursachen.</p>
+<label class="opt"><input type="checkbox" id="permitPublish" disabled>Geprüfte Änderungen auf eigenen Branches veröffentlichen und PRs erstellen. Kein Merge.</label>
+<div class="actions"><button class="primary" id="startCycle" disabled>Projektlauf starten</button><button id="pauseCycle" disabled>Pausieren</button><button id="resumeCycle" disabled>Fortsetzen</button><button id="stopCycle" disabled>Beenden</button></div>
+<p id="cycleNotice" role="status"></p><div id="cycleDetails"></div></section>
 <div class="split">
 <aside class="box"><h2>Issue auswählen</h2><form id="schedule">
 <label>Freigegebenes Projekt<input id="projectName" required placeholder="owner/repo" autocomplete="off"></label>

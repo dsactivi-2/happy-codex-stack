@@ -1,3 +1,5 @@
+import {projectCycle} from './cycle.mjs'
+import {sourcePack} from './source.mjs'
 import {review} from './review.mjs'
 import {scheduler,QueueError,worker} from './queue.mjs'
 import {connection,pressure,resources} from './health.mjs'
@@ -5,16 +7,31 @@ import {connection,pressure,resources} from './health.mjs'
 const check=(ok,reason)=>{if(!ok)throw new QueueError(reason)}
 const number=n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647
 export function operations({root,allowed,token,boat,bridge,request=fetch,run=worker,
-  sample=()=>resources(root),cloudProject,inspect=review}){
+  sample=()=>resources(root),cloudProject,inspect=review,repoId,writer,now=Date.now,lookup,deliver}){
   const enabled=!!(allowed&&token&&/^[a-z\d][a-z\d-]{0,38}\/[a-z\d_][a-z\d_.-]{0,99}$/i.test(allowed)&&!allowed.includes('..'))
   const cloud=enabled&&cloudProject===allowed
-  const queue=scheduler({root,allowed:enabled?allowed:null,sample,run,overflow:cloud?boat.overflow:null})
-  async function github(path){
+  const execute=run===worker?async(job,signal)=>{
+    if(!job)return worker(null,signal)
+    const pack=await sourcePack(allowed,job.base,token,signal)
+    return worker(job,signal,undefined,pack)
+  }:run
+  const queue=scheduler({root,allowed:enabled?allowed:null,sample,run:execute,overflow:cloud?boat.overflow:null,
+    now,authorize:job=>cycle.authorize(job)})
+  async function github(path,signal){
     const response=await request('https://api.github.com/repos/'+allowed+path,{method:'GET',redirect:'error',
-      signal:AbortSignal.timeout(9000),headers:{authorization:'Bearer '+token,accept:'application/vnd.github+json'}})
+      signal:AbortSignal.any([AbortSignal.timeout(9000),...(signal?[signal]:[])]),headers:{authorization:'Bearer '+token,accept:'application/vnd.github+json'}})
     check(response.ok&&!response.redirected,'GitHub nicht erreichbar')
     return response.json()
   }
+  async function graphql(query,variables,signal){
+    const res=await request('https://api.github.com/graphql',{method:'POST',redirect:'error',
+      signal:AbortSignal.any([AbortSignal.timeout(12000),signal]),headers:{authorization:'Bearer '+token,'content-type':'application/json'},
+      body:JSON.stringify({query,variables})})
+    check(res.ok&&!res.redirected,'GitHub-Abfrage fehlgeschlagen')
+    const response=await res.json();check(response.data&&!response.errors,'GitHub unvollständig');return response.data
+  }
+  const cycle=projectCycle({root,repo:enabled?allowed:null,repoId,queue,github,graphql,request,writer:writer?.token===token?null:writer,lookup,deliver,now,
+    inspect:number=>inspect({repo:allowed,number},{allowed,token,request})})
   async function action(b){
     if(b.op==='telemetry'){
       const links=await connection(bridge),metrics=sample(),{jobs,lastTick}=queue.list()
@@ -24,13 +41,15 @@ export function operations({root,allowed,token,boat,bridge,request=fetch,run=wor
       const [links,service]=await Promise.all([connection(bridge),enabled?run(null,AbortSignal.timeout(3000)).catch(()=>null):null])
       const metrics=sample()
       return {links,metrics,pressure:pressure(metrics),project:enabled?allowed:null,cloud,
-        worker:service?.project===allowed&&service?.ready===true,...queue.list()}
+        worker:service?.project===allowed&&service?.ready===true,cycle:cycle.view(),...queue.list()}
     }
     check(enabled&&b.repo===allowed,'Projekt nicht freigegeben')
+    if(['start','pause','resume','stop'].includes(b.op))return cycle.control(b)
     if(b.op==='cancel'){queue.cancel(b.id);return {ok:true}}
     if(b.op==='result')return queue.result(b.id)
-    if(b.op==='prune'&&b.confirm===true){queue.prune();return {ok:true}}
+    if(b.op==='prune'&&b.confirm===true){check(cycle.view().status==='stopped','Zuerst Projektlauf beenden');queue.prune();return {ok:true}}
     if(b.op==='review')return inspect({repo:allowed,number:b.number},{allowed,token,request})
+    check(cycle.view().status==='stopped','Projektlauf zuerst beenden')
     check(b.op==='issue'&&b.confirm===true&&number(b.issue),'Issue und Projekt ausdrücklich bestätigen')
     check(!b.cloud||cloud&&b.allowCosts===true,'Cloud-Einwilligung fehlt')
     const issue=await github('/issues/'+b.issue)
@@ -52,5 +71,5 @@ export function operations({root,allowed,token,boat,bridge,request=fetch,run=wor
     check(text.length<=(b.cloud?11500:24000),'Issue ist zu lang')
     return queue.enqueue({repo:allowed,id:b.id,issue:b.issue,base,text,cloud:b.cloud===true,parent:b.parent||null})
   }
-  return {action,tick:queue.tick}
+  return {action,tick:async()=>{await cycle.poll();await queue.tick()}}
 }

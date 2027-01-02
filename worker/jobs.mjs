@@ -49,7 +49,7 @@ export function command(file,args,{cwd,env,signal,owner,input='',limit=0}){
     })
   })
 }
-export function execute(job,{root,allowed,signal,apiKey,credential,owner,run=command,profile='npm'}){
+export function execute(job,{root,allowed,signal,apiKey,pack,owner,run=command,profile='npm'}){
   if(!project(allowed)||job.repo!==allowed||!Number.isSafeInteger(job.issue)||job.issue<1||
     !/^[a-f0-9]{40}$/.test(job.base)||typeof job.text!=='string'||!job.text.trim()||job.text.length>24000||!apiKey)throw Error('job')
   return isolated(root,async(cwd,home)=>{
@@ -57,9 +57,9 @@ export function execute(job,{root,allowed,signal,apiKey,credential,owner,run=com
     const opts={cwd,env,owner,signal}
     const git=(...args)=>run('git',args,opts)
     await git('init','-q')
-    const auth=credential?{GIT_CONFIG_COUNT:'1',GIT_CONFIG_KEY_0:'http.https://github.com/.extraHeader',
-      GIT_CONFIG_VALUE_0:'Authorization: Basic '+Buffer.from('x-access-token:'+credential).toString('base64')}:{}
-    await run('git',['fetch','--no-tags','--depth=1','https://github.com/'+allowed+'.git',job.base],{...opts,env:{...env,...auth}})
+    if(!Buffer.isBuffer(pack)||pack.subarray(0,4).toString()!=='PACK')throw Error('pack')
+    await run('git',['index-pack','--stdin'],{...opts,input:pack})
+    fs.writeFileSync(cwd+'/.git/shallow',job.base+'\n',{flag:'wx',mode:0o644})
     await git('checkout','--detach',job.base)
     if(profile==='npm'&&fs.existsSync(cwd+'/package-lock.json')){
       await run('npm',['ci','--ignore-scripts','--no-audit','--no-fund'],opts)

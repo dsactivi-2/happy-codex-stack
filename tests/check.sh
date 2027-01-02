@@ -8,14 +8,14 @@ python3 tests/render.py
 [[ $before == "$(sha256sum install.sh happy-*.yaml operations.yaml)" ]]
 for f in install.sh publish.sh; do bash -n "$f"; done
 node --check desktop.mjs
-node --test tests/{variant-d,connections,jobs,overflow,operations,review}.mjs
+node --test tests/{variant-d,connections,jobs,overflow,operations,review,cycle,discover,publish,source}.mjs
 for f in worker/*.mjs agent/*.mjs dashboard/*.mjs dashboard/*.js; do node --check "$f"; done
 for f in happy-*.yaml garm-portainer.yaml; do docker compose -f "$f" config -q; done
 for f in happy-*.yaml; do
   JOB_PROJECT=example/demo docker compose -f "$f" -f operations.yaml -f telemetry.yaml config -q
   grep -q 'max-size: "10m", max-file: "3"' "$f"
 done
-! grep -q docker.sock happy-*.yaml operations.yaml telemetry.yaml || exit 1
+! grep -q docker.sock happy-*.yaml operations.yaml telemetry.yaml publish.yaml || exit 1
 ./install.sh --check "$HAPPY_DOMAIN"
 if ./install.sh --check 'bad.example.org/path'; then exit 1; fi
 tmp=$(mktemp -d)

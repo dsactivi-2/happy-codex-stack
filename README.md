@@ -2,7 +2,7 @@
 
 Variante D verbindet drei unabhängige Codex-Container mit einer Happy-Zentrale und zwei zusätzlichen Compute-Runnern auf einem Docker-Host. Alle sechs Dienste haben eigene Home- und Arbeitsvolumes. Caddy stellt Happy Web und die zentrale Verwaltung mit automatischem HTTPS unter einer Domain bereit.
 
-**Neu im Leitstand** · [Betrieb, Live-Messwerte und Issue-Aufträge](docs/operations.md) trennt die Prüfung beider Runner von Chat und Kopplung. Der optionale Worker verarbeitet einzeln freigegebene Issues und liefert nach lokalem Test einen Patch. [GitHub und Graphify](docs/review.md) unterstützen die manuelle PR-Entscheidung. [Verschlüsselte Backups](backup/README.md), externe Telemetrie, der Worker und der kostenpflichtige Cloud-Überlauf sind separat zu aktivieren. Ein normales Update registriert keinen Shared-Rechner.
+**Neu im Leitstand** · [Betrieb, Live-Messwerte und Issue-Aufträge](docs/operations.md) trennt die Prüfung beider Runner von Chat und Kopplung. Der optionale Worker verarbeitet einzeln ausgewählte Issues oder nach ausdrücklichem Start [alle geeigneten offenen und neu eingehenden Issues](docs/operations.md#alle-geeigneten-offenen-issues) eines freigegebenen Projekts. Die [PR-Übergabe](docs/publish.md) erfordert eine gesonderte Schreibfreigabe. Sonst bleibt das Ergebnis ein lokaler Patch. [GitHub und Graphify](docs/review.md) unterstützen die manuelle PR-Entscheidung. [Verschlüsselte Backups](backup/README.md), externe Telemetrie, der Worker und der kostenpflichtige Cloud-Überlauf sind separat zu aktivieren. Ein normales Update registriert keinen Shared-Rechner.
 
 ## 1. Installation
 

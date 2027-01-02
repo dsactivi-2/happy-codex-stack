@@ -3,7 +3,7 @@ import http from 'node:http'
 import fs from 'node:fs'
 const socket='/control/jobs.sock',root='/scratch',owner={uid:10001,gid:10001}
 const profile=process.env.JOB_TEST||'npm'
-const allowed=process.env.JOB_PROJECT,apiKey=fs.readFileSync('/run/secrets/codex-key','utf8').trim(),credential=fs.readFileSync('/run/secrets/github-read','utf8').trim()
+const allowed=process.env.JOB_PROJECT,apiKey=fs.readFileSync('/run/secrets/codex-key','utf8').trim()
 if(!project(allowed)||!apiKey||!['npm','node','script'].includes(profile))throw Error('Worker-Konfiguration fehlt')
 reap(root)
 fs.rmSync(socket,{force:true})
@@ -16,10 +16,13 @@ const server=http.createServer(async(req,res)=>{
   active=controller
   res.on('close',()=>controller.abort())
   try{
-    let raw=''
-    for await(const chunk of req.setEncoding('utf8')){raw+=chunk;if(raw.length>65536)throw Error()}
+    const chunks=[];let size=0
+    for await(const chunk of req){size+=chunk.length;if(size>25*1024*1024)throw Error();chunks.push(chunk)}
+    const all=Buffer.concat(chunks),pos=all.indexOf(10)
+    if(pos<1||pos>131072)throw Error()
+    const raw=all.subarray(0,pos).toString(),pack=all.subarray(pos+1)
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(1200000)])
-    const result=await execute(JSON.parse(raw),{root,allowed,signal,apiKey,credential,owner,profile})
+    const result=await execute(JSON.parse(raw),{root,allowed,signal,apiKey,pack,owner,profile})
     reply(200,result)
   }catch{reply(400,{error:'job failed'})}
   finally{active=null}

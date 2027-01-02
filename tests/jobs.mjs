@@ -35,7 +35,7 @@ test('synthetic git repository, actual diff and test gate, credential separation
   const root=dir(t),signal=new AbortController().signal
   for(const failure of [false,true]){
     const run=async(file,args,opts)=>{
-      if(args[0]==='fetch'){assert.ok(opts.env.GIT_CONFIG_VALUE_0);return}
+      if(args[0]==='index-pack')return
       assert.equal(opts.env.GIT_CONFIG_VALUE_0,undefined)
       if(args[0]==='checkout')return
       if(file==='codex'){assert.ok(opts.env.CODEX_API_KEY);fs.writeFileSync(opts.cwd+'/result.txt','example');return}
@@ -43,7 +43,7 @@ test('synthetic git repository, actual diff and test gate, credential separation
       if(file==='npm')return command(process.execPath,['-e',`process.exit(${Number(failure)})`],opts)
       return command(file,args,opts)
     }
-    const promise=execute(create(),{root,allowed,signal,apiKey:'fixture',credential:'test',run})
+    const promise=execute(create(),{root,allowed,signal,apiKey:'fixture',pack:Buffer.from('PACK'),run})
     if(failure)await assert.rejects(promise);else assert.match((await promise).patch,/\+example/)
     assert.deepEqual(fs.readdirSync(root),[])
   }

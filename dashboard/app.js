@@ -355,11 +355,12 @@ setInterval(()=>{
 
 let snapshot,measuring=false,received=0,prReport
 const ops=(op,body={})=>api('operations',{op,repo:$('#projectName').value.trim(),...body})
-const reasons={busy:'Lokaler Auftrag läuft',disk:'Plattenreserve',ram:'RAM-Reserve',cpu:'CPU-Last',worker:'Worker fehlt oder ist belegt',ready:'Kapazität vorhanden',unknown:'Messung fehlt',idle:'Leerlauf','cloud-limit':'Boat-Freigabe oder Limit prüfen'}
+const reasons={paused:'Projektprüfung oder Pause',busy:'Lokaler Auftrag läuft',disk:'Plattenreserve',ram:'RAM-Reserve',cpu:'CPU-Last',worker:'Worker fehlt oder ist belegt',ready:'Kapazität vorhanden',unknown:'Messung fehlt',idle:'Leerlauf','cloud-limit':'Boat-Freigabe oder Limit prüfen'}
 const stages={waiting:'Wartet',running:'In Arbeit',dispatching:'Übergabe',cloud:'An Boat übergeben · dort prüfen',tested:'Tests bestanden',failed:'Fehlgeschlagen',cancelled:'Abgebrochen',expired:'Abgelaufen',revoked:'Freigabe entzogen',uncertain:'Ausführung unklar · manuell prüfen'}
 function clearOperations(){
   snapshot=prReport=null;received=0
   $('#schedule').reset();$('#inspectPr').reset()
+  $('#permitPublish').checked=false;$('#cycleDetails').replaceChildren();$('#cycleNotice').textContent=''
   for(const id of ['findings','localJobs','capacity','load','signals','jobStatus'])$('#'+id).replaceChildren()
   $('#scheduleButton').disabled=true
 }
@@ -372,7 +373,14 @@ function freshness(){
     $('#signals').replaceChildren(el('small','Verbindungsstatus unbekannt'))
     $('#capacity').textContent=$('#load').textContent=''
   }
-  $('#scheduleButton').disabled=!live||!snapshot?.project
+  const c=snapshot?.cycle,stopped=c?.status==='stopped'
+  $('#scheduleButton').disabled=!live||!snapshot?.project||!stopped
+  $('#startCycle').disabled=!live||!c?.available||!stopped
+  $('#resumeCycle').disabled=!live||c?.status!=='paused'
+  $('#pauseCycle').disabled=c?.status!=='active'
+  $('#stopCycle').disabled=!c||stopped
+  $('#permitPublish').disabled=!c?.writable||c?.status==='active'
+  $('#prune').disabled=!stopped
 }
 async function measure(){
   if(measuring||!key||page!=='operations')return
@@ -381,7 +389,7 @@ async function measure(){
   try{
     const s=await ops('status')
     if(v!==generation||!key)return
-    snapshot=s;received=start
+    snapshot=s;received=start;showCycle(s.cycle)
     const flags=[['Build',s.links.build],['Test',s.links.test],['Hub gekoppelt',s.links.paired]]
     $('#signals').replaceChildren(...flags.map(([name,value])=>badge(value===true,name+' · Ja',name+(value===false?' · Nein':' · Unbekannt'))))
     const m=s.metrics
@@ -403,7 +411,7 @@ async function measure(){
           const a=el('a','Patch');a.download=`issue-${j.issue}-${r.base.slice(0,12)}.patch`
           a.href=URL.createObjectURL(new Blob([r.patch],{type:'text/plain'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000)
         }))
-        if(j.attempt<2)row.append(operation('Korrektur',async()=>{
+        if(j.attempt<2&&!j.cycle)row.append(operation('Korrektur',async()=>{
           const r=prReport
           if(!current()||!r?.blocked||!r.complete||!r.open||r.repo!==s.project||r.number!==+$('#prNumber').value)throw Error('Zuerst den zugehörigen offenen PR mit Befund prüfen.')
           const note=prompt(`PR #${r.number} gehört zu Issue #${j.issue}? Korrekturauftrag eingeben. Der Codex-Lauf kann Kosten verursachen.`)
@@ -446,3 +454,36 @@ submit('inspectPr',async()=>{
     ...r.reasons.map(s=>el('p',s)),...r.graphify.map(s=>el('p','Graphify · '+s)),...r.checks.map(c=>el('p',c.name+' · '+c.status)))
   if(r.head){const a=el('a','Geprüften Stand auf GitHub öffnen ↗');a.href=`https://github.com/${repo}/commit/${r.head}`;a.target='_blank';a.rel='noreferrer';box.append(a)}
 })
+
+function showCycle(c){
+  const state=$('#cycleState')
+  state.textContent=({active:'Aktiv',paused:'Pausiert',stopped:'Aus'})[c.status]
+  state.className=c.status==='active'?'':'off'
+  const timer=c.scanned?' · Scan '+new Date(c.scanned).toLocaleString('de-DE'):''
+  $('#cycleNotice').textContent=(!c.available?'Freigegebenes Projekt mit numerischer GitHub-ID erforderlich':c.notice||'Bereit für die ausdrückliche Freigabe')+timer+
+    (c.writable?'':' · Kein Schreibzugang. Patches verbleiben im Leitstand.')
+  const stagesExtra={queued:'Eingeplant',patch:'Patch wartet auf Übergabe',publishing:'Übernahme läuft',review:'PR-Prüfung läuft oder gesperrt',
+    manual:'Manuelle Merge-Entscheidung',attention:'Manuell prüfen',limit:'Korrekturlimit erreicht',obsolete:'Auswahl geändert'}
+  const details=$('#cycleDetails'),skips=Object.entries(c.skipped||{}).map(([label,n])=>`${label} ${n}`)
+  details.replaceChildren(el('small',[`${c.eligible||0} geeignet`,...skips].join(' · ')))
+  for(const item of c.items||[]){
+    const row=el('p',`#${item.number} · ${stagesExtra[item.stage]||stages[item.stage]||'Prüfen'} · Korrekturen ${item.attempt}/2 `)
+    if(item.pr){
+      const a=el('a',`PR #${item.pr} ↗`)
+      a.href=`https://github.com/${snapshot.project}/pull/${item.pr}`;a.target='_blank';a.rel='noreferrer';row.append(a)
+    }
+    details.append(row)
+  }
+}
+for(const op of ['start','pause','resume','stop'])$('#'+op+'Cycle').onclick=async()=>{
+  const begin=op==='start'||op==='resume',repo=begin?$('#projectName').value.trim():snapshot?.project
+  if(!repo||repo!==snapshot?.project||begin&&!current())return report(Error('Exakten Projektnamen und Messung prüfen.'))
+  const publish=begin&&snapshot.cycle.writable&&$('#permitPublish').checked
+  if(!confirm(begin?`${repo} · Alle geeigneten offenen und neuen Issues bis zum Stopp bearbeiten? Modellkosten möglich. `+
+    (publish?'Eigene Branches und PRs erstellen, bis zu zwei Korrekturen veröffentlichen. Kein Merge.':'Nur getestete Patches ablegen.'):
+    `${repo} · ${op==='stop'?'Projektlauf beenden und wartende Laufaufträge abbrechen':'Pausieren, aktive Arbeit abbrechen und wartende Einträge behalten'}? Bereits veröffentlichte Änderungen bleiben bestehen.`))return
+  try{
+    const c=await ops(op,{repo,confirm:true,publish})
+    if(key&&snapshot){snapshot.cycle=c;$('#permitPublish').checked=false;showCycle(c);freshness();await measure()}
+  }catch(e){report(e)}
+}

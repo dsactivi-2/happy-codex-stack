@@ -22,6 +22,7 @@ async function api(action,more={}){
   return data
 }
 function logout(){
+  clearOperations()
   clearCloud()
   key=''
   $('#key').value=''
@@ -124,7 +125,7 @@ function submit(id,fn){
     const b=e.target.querySelector('button')
     b.disabled=true
     try{await fn()}catch(err){if(id==='auth')$('#loginerror').textContent=err.message;else report(err)}
-    finally{b.disabled=false}
+    finally{b.disabled=false;if(id==='schedule')freshness()}
   }
 }
 submit('auth',async()=>{key=$('#key').value.trim();await refresh();$('#key').value=''})
@@ -196,6 +197,7 @@ for(const b of document.querySelectorAll('#tabs button'))b.onclick=()=>{
   generation++
   page=b.dataset.page
   tabs()
+  if(page==='operations')measure().catch(report)
   if(page==='cloud')loadCloud(true).catch(report)
   if(page==='plugins')loadPlugins().catch(report)
   if(page==='local')refresh().catch(report)
@@ -350,3 +352,97 @@ setInterval(()=>{
   if(cloudSettings.queue?.length||cloudSettings.boxes.some(vm=>vm.job==='Wartet auf VM'||['provisioning','cloning','archiving','init','provisioned'].includes(vm.state)))
     loadCloud().catch(()=>{})
 },15000)
+
+let snapshot,measuring=false,received=0,prReport
+const ops=(op,body={})=>api('operations',{op,repo:$('#projectName').value.trim(),...body})
+const reasons={busy:'Lokaler Auftrag läuft',disk:'Plattenreserve',ram:'RAM-Reserve',cpu:'CPU-Last',worker:'Worker fehlt oder ist belegt',ready:'Kapazität vorhanden',unknown:'Messung fehlt',idle:'Leerlauf','cloud-limit':'Boat-Freigabe oder Limit prüfen'}
+const stages={waiting:'Wartet',running:'In Arbeit',dispatching:'Übergabe',cloud:'An Boat übergeben · dort prüfen',tested:'Tests bestanden',failed:'Fehlgeschlagen',cancelled:'Abgebrochen',expired:'Abgelaufen',revoked:'Freigabe entzogen',uncertain:'Ausführung unklar · manuell prüfen'}
+function clearOperations(){
+  snapshot=prReport=null;received=0
+  $('#schedule').reset();$('#inspectPr').reset()
+  for(const id of ['findings','localJobs','capacity','load','signals','jobStatus'])$('#'+id).replaceChildren()
+  $('#scheduleButton').disabled=true
+}
+function current(){return snapshot?.metrics&&Date.now()-received<20000&&snapshot.pressure!=='unknown'}
+function freshness(){
+  const live=current()
+  $('#fresh').className=live?'':'off'
+  $('#fresh').textContent=live?'Gemessen um '+new Date(snapshot.metrics.at).toLocaleTimeString('de-DE'):'Keine aktuelle Messung · Start gesperrt'
+  if(!live){
+    $('#signals').replaceChildren(el('small','Verbindungsstatus unbekannt'))
+    $('#capacity').textContent=$('#load').textContent=''
+  }
+  $('#scheduleButton').disabled=!live||!snapshot?.project
+}
+async function measure(){
+  if(measuring||!key||page!=='operations')return
+  measuring=true
+  const v=generation,start=Date.now()
+  try{
+    const s=await ops('status')
+    if(v!==generation||!key)return
+    snapshot=s;received=start
+    const flags=[['Build',s.links.build],['Test',s.links.test],['Hub gekoppelt',s.links.paired]]
+    $('#signals').replaceChildren(...flags.map(([name,value])=>badge(value===true,name+' · Ja',name+(value===false?' · Nein':' · Unbekannt'))))
+    const m=s.metrics
+    $('#capacity').textContent=m?`${m.cpus} CPUs · Last (1 min) ${m.load.toFixed(2)} · ${m.ram} MiB RAM verfügbar · ${(m.disk/1024).toFixed(1)} GiB im Datenvolume frei`:''
+    $('#load').textContent=(reasons[s.pressure]||'Unbekannt')+' · '+(s.project?`Projekt ${s.project} · Worker ${s.worker?'bereit':'belegt oder offline'}`:'Keine Projektfreigabe eingerichtet')
+    $('#spill').disabled=!s.cloud
+    if(!s.cloud)$('#spill').checked=false
+    $('#jobStatus').textContent=`${s.jobs.filter(j=>j.state==='waiting').length} warten · maximal ein lokaler Lauf · ${reasons[s.reason]||'Status offen'}`
+    $('#localJobs').replaceChildren(...s.jobs.slice().reverse().map(j=>{
+      const row=el('div','','row')
+      row.append(el('strong',`#${j.issue} · ${stages[j.state]||'Unbekannt'}`),el('small',new Date(j.created).toLocaleString('de-DE')))
+      if(['waiting','running'].includes(j.state))row.append(operation('Abbrechen',async()=>{
+        if(confirm(`Issue #${j.issue} abbrechen?`)){await ops('cancel',{id:j.id});await measure()}
+      }))
+      if(j.state==='tested'){
+        row.append(operation('Patch laden',async()=>{
+          const r=await ops('result',{id:j.id})
+          if(!key||v!==generation)return
+          const a=el('a','Patch');a.download=`issue-${j.issue}-${r.base.slice(0,12)}.patch`
+          a.href=URL.createObjectURL(new Blob([r.patch],{type:'text/plain'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000)
+        }))
+        if(j.attempt<2)row.append(operation('Korrektur',async()=>{
+          const r=prReport
+          if(!current()||!r?.blocked||!r.complete||!r.open||r.repo!==s.project||r.number!==+$('#prNumber').value)throw Error('Zuerst den zugehörigen offenen PR mit Befund prüfen.')
+          const note=prompt(`PR #${r.number} gehört zu Issue #${j.issue}? Korrekturauftrag eingeben. Der Codex-Lauf kann Kosten verursachen.`)
+          if(note){await ops('issue',{issue:j.issue,number:r.number,head:r.head,parent:j.id,note,confirm:true,id:crypto.randomUUID()});await measure()}
+        }))
+      }
+      return row
+    }))
+  }catch(e){if(v===generation)received=0;throw e}
+  finally{measuring=false;freshness()}
+}
+$('#sample').onclick=()=>measure().catch(report)
+setInterval(()=>{if(page==='operations'&&key&&!document.hidden)measure().catch(report)},10000)
+setInterval(()=>{if(page==='operations')freshness()},1000)
+submit('schedule',async()=>{
+  const repo=$('#projectName').value.trim(),cloud=$('#spill').checked
+  const selection=[...new Set($('#issues').value.split(',').map(v=>Number(v.trim())))]
+  if(!current()||repo!==snapshot.project||selection.length>10||selection.some(n=>!Number.isSafeInteger(n)||n<1))throw Error('Projekt und bis zu zehn Issue-Nummern prüfen.')
+  if(!confirm(`${repo} · Nur Issues ${selection.join(', ')} starten? Modellkosten möglich.${cloud?' Bei CPU-/RAM-Überlast kostenpflichtige Boat-VM zulassen und Issue-Inhalt übertragen.':''}`))return
+  const version=generation
+  for(const issue of selection){
+    if(!current()||!key||generation!==version)throw Error('Auswahl unterbrochen. Warteschlange prüfen.')
+    await ops('issue',{repo,issue,id:crypto.randomUUID(),confirm:true,cloud,allowCosts:cloud})
+    $('#issues').value=selection.slice(selection.indexOf(issue)+1).join(', ')
+  }
+  $('#spill').checked=false;await measure()
+})
+$('#prune').onclick=async()=>{
+  if(!confirm('Abgeschlossene Aufträge und Patches älter als sieben Tage entfernen?'))return
+  try{await ops('prune',{confirm:true});await measure()}catch(e){report(e)}
+}
+submit('inspectPr',async()=>{
+  const version=generation,number=+$('#prNumber').value,repo=$('#projectName').value.trim(),box=$('#findings')
+  prReport=null;box.replaceChildren(el('p','Prüfung läuft. Keine Freigabe.'))
+  const r=await ops('review',{number,repo})
+  if(version!==generation||!key)return
+  prReport={...r,number,repo}
+  box.replaceChildren(badge(!r.blocked,'Manuelle Entscheidung offen','Gesperrt'),
+    el('p',`PR #${number} · ${r.reviews} offene Review-Signale · ${r.threads} offene Diskussionen · Stand ${new Date().toLocaleTimeString()}`),
+    ...r.reasons.map(s=>el('p',s)),...r.graphify.map(s=>el('p','Graphify · '+s)),...r.checks.map(c=>el('p',c.name+' · '+c.status)))
+  if(r.head){const a=el('a','Geprüften Stand auf GitHub öffnen ↗');a.href=`https://github.com/${repo}/commit/${r.head}`;a.target='_blank';a.rel='noreferrer';box.append(a)}
+})

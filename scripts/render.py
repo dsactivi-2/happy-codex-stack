@@ -103,7 +103,7 @@ services:
     entrypoint: ["/bin/sh","-ec"]
     command:
       - |
-'''+block('cd /tmp\n'+''.join(writefile(f,'dashboard/'+f) for f in ['health.mjs','runners.mjs','desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
+'''+block('cd /tmp\n'+''.join(writefile(f,'dashboard/'+f) for f in ['operations.mjs','queue.mjs','review.mjs','health.mjs','runners.mjs','desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
     relay=read('scripts/relay.yaml')
     if prebuilt:
         relay='''  happy:
@@ -155,3 +155,51 @@ Path('happy-portainer.yaml').write_text(main)
 Path('happy-prebuilt.yaml').write_text(render(True))
 Path('install.sh').write_text(read('scripts/installer.in').replace('@@STACK@@',main))
 Path('install.sh').chmod(0o755)
+
+# The optional worker receives only its own project, short-lived filesystem and socket.
+worker = """# Optional override. Use with either generated compose file.
+services:
+  dashboard:
+    environment:
+      JOB_PROJECT: "${JOB_PROJECT:?Select a project}"
+      OVERFLOW_PROJECT: "${OVERFLOW_PROJECT:-}"
+    secrets: [github-read]
+    volumes: ["joblink:/jobs:ro"]
+  jobs:
+    image: node:24-bookworm
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
+    cpus: 2
+    mem_limit: 3g
+    pids_limit: 256
+    networks: [jobs]
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      JOB_PROJECT: "${JOB_PROJECT:?Select a project}"
+      JOB_TEST: "${JOB_TEST:-npm}"
+    secrets: [github-read, codex-key]
+    volumes: ["joblink:/control"]
+    tmpfs: ["/scratch:mode=0711,size=1024m", "/tmp:mode=1777,size=256m"]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+""" + block("""umask 022
+if [ ! -e /opt/ready ]; then
+  npm install -g --ignore-scripts @openai/codex@0.180.0
+  touch /opt/ready
+fi
+""" + writefile('/opt/jobs.mjs','worker/jobs.mjs') + writefile('/opt/server.mjs','worker/server.mjs') + 'exec node /opt/server.mjs', 8) + """networks:
+  jobs: {}
+volumes:
+  joblink: {}
+secrets:
+  github-read:
+    file: /etc/happy-operations/github-read
+  codex-key:
+    file: /etc/happy-operations/codex-key
+"""
+Path('operations.yaml').write_text(worker)

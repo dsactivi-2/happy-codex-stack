@@ -34,7 +34,7 @@ test('Hub socket and CLI report only runner flags even without workspaces or pai
   await read(0,{build:true,test:true})
   runners[1].status='disconnected'
   await read(1,{build:true,test:false})
-  runners.push(runners[0]);await read(2,{build:null,test:null})
+  runners.push(runners[0]);await read(2,{build:null,test:false})
   assert.deepEqual(paths,Array(3).fill('/v0/runners'))
   const bridge=(_,body)=>new Promise((resolve,reject)=>{
     const req=http.request({socketPath:root+'/api.sock',method:'POST'},res=>{let raw='';res.on('data',c=>raw+=c);res.on('end',()=>resolve(JSON.parse(raw)))})

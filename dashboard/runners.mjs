@@ -8,9 +8,10 @@ const req=http.request({socketPath:(process.env.SOCKET_ROOT||'/links')+'/hub/api
   res.on('end',()=>{
     try{
       const {build,test}=JSON.parse(raw)
-      if(res.statusCode!==200||![build,test].every(v=>typeof v==='boolean'))return unknown()
-      console.log(JSON.stringify({build,test}))
-      process.exitCode=build&&test?0:1
+      if(res.statusCode!==200)return unknown()
+      const flag=x=>typeof x==='boolean'?x:null
+      console.log(JSON.stringify({build:flag(build),test:flag(test)}))
+      process.exitCode=[build,test].some(v=>flag(v)===null)?2:build&&test?0:1
     }catch{unknown()}
   })
 })

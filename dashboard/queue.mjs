@@ -1,0 +1,105 @@
+import fs from 'node:fs'
+import http from 'node:http'
+import {createHash} from 'node:crypto'
+import {pressure} from './health.mjs'
+
+const check=(ok,reason)=>{if(!ok)throw new QueueError(reason)}
+export class QueueError extends Error{}
+const hash=data=>createHash('sha256').update(data).digest('hex')
+const validId=id=>typeof id==='string'&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)
+const open=j=>['waiting','running','dispatching'].includes(j.state)
+export function worker(job,signal,socketPath='/jobs/jobs.sock'){
+  return new Promise((resolve,reject)=>{
+    const req=http.request({method:job?'POST':'GET',socketPath,path:job?'/run':'/ready',agent:false,signal},res=>{
+      let raw=''
+      res.setEncoding('utf8').on('data',s=>{raw+=s;if(raw.length>1800000)req.destroy(Error())})
+      res.on('error',reject).on('end',()=>{
+        try{if(res.statusCode!==200)throw Error();resolve(JSON.parse(raw))}catch{reject(Error('worker'))}
+      })
+    })
+    req.on('error',reject).end(job?JSON.stringify(job):undefined)
+  })
+}
+export function scheduler({root,allowed,sample,run=worker,overflow,now=Date.now}){
+  const file=root+'/operations.json'
+  const jobs=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):[]
+  const save=()=>{
+    fs.writeFileSync(file+'.tmp',JSON.stringify(jobs),{mode:0o600,flush:true})
+    fs.renameSync(file+'.tmp',file)
+  }
+  let active,busy=false,lastTick=null,reason='unknown'
+  function finish(job,state){job.state=state;job.finished=now();delete job.text;save()}
+  // Never replay a possibly delivered command after losing its acknowledgement.
+  for(const j of jobs)if(['running','dispatching'].includes(j.state))finish(j,'uncertain')
+  function enqueue({id,repo,issue,base,text,cloud=false,parent=null}){
+    check(validId(id)&&repo===allowed&&!!allowed&&Number.isSafeInteger(issue)&&issue>0&&
+      typeof base==='string'&&/^[a-f0-9]{40}$/.test(base)&&typeof text==='string'&&text.trim()&&text.length<=24000,'Auftrag prüfen')
+    check(cloud===false||cloud===true&&!!overflow,'Cloud nicht freigegeben')
+    const signature=hash(JSON.stringify([repo,issue,base,text,cloud,parent]))
+    const found=jobs.find(j=>j.id===id)
+    if(found){check(found.signature===signature,'Vorgangs-ID bereits belegt');return {id}}
+    check(jobs.filter(open).length<10,'Warteschlange voll')
+    check(!jobs.some(j=>open(j)&&j.repo===repo&&j.issue===issue),'Issue bereits eingeplant')
+    const prev=parent&&jobs.find(j=>j.id===parent)
+    if(parent)check(prev?.repo===repo&&prev.issue===issue&&prev.state==='tested'&&prev.attempt<2&&!jobs.some(j=>j.parent===parent),'Korrekturlimit erreicht')
+    check(jobs.length<200,'Archiv voll. Ergebnisse sichern und abgeschlossene Vorgänge bereinigen.')
+    jobs.push({id,signature,repo,issue,base,text,cloud,parent,attempt:prev?prev.attempt+1:0,created:now(),state:'waiting'})
+    save();return {id}
+  }
+  function cancel(id){
+    const j=jobs.find(j=>j.id===id&&j.repo===allowed)
+    check(j&&['waiting','running'].includes(j.state),'Kein abbrechbarer Auftrag')
+    if(j.state==='running')active.abort()
+    else finish(j,'cancelled')
+  }
+  async function tick(){
+    let running
+    if(busy)return
+    busy=true
+    try{
+      lastTick=now()
+      for(const j of jobs)if(j.state==='waiting'&&now()-j.created>3600000)finish(j,'expired')
+      const job=jobs.find(j=>j.state==='waiting')
+      if(!job){reason='idle';return}
+      if(job.repo!==allowed){finish(job,'revoked');return}
+      reason=pressure(sample(),now())
+      if(reason!=='ready'){
+        if(!overflow||!job.cloud||!['cpu','ram'].includes(reason)||now()-job.created<60000)return
+        job.state='dispatching';save()
+        try{await overflow(job);finish(job,'cloud')}
+        catch(e){if(e.name==='BoatError'){job.state='waiting';reason='cloud-limit';save()}else finish(job,'uncertain')}
+        return
+      }
+      if(active){reason='busy';return}
+      const w=await run(null,AbortSignal.timeout(3000)).catch(()=>null)
+      if(job.state!=='waiting')return
+      if(!w?.ready||w.project!==allowed){reason='worker';return}
+      reason=pressure(sample(),now());if(reason!=='ready')return
+      active=new AbortController();job.state='running';job.started=now();save()
+      running=perform(job)
+    }finally{busy=false}
+    return running
+  }
+  async function perform(job){
+      try{
+        const signal=AbortSignal.any([active.signal,AbortSignal.timeout(1250000)])
+        const r=await run({repo:job.repo,issue:job.issue,base:job.base,text:job.text},signal)
+        if(active.signal.aborted)return finish(job,'cancelled')
+        if(!r?.tested||r.base!==job.base||typeof r.patch!=='string'||!r.patch.trim()||Buffer.byteLength(r.patch)>262144)throw Error()
+        job.patch=r.patch;job.digest=hash(r.patch);finish(job,'tested')
+      }catch{finish(job,active.signal.aborted?'cancelled':'failed')}
+      finally{active=null}
+  }
+  function result(id){
+    const job=jobs.find(j=>j.id===id&&j.repo===allowed&&j.state==='tested')
+    check(job&&job.digest===hash(job.patch),'Kein geprüftes Ergebnis')
+    return {repo:job.repo,issue:job.issue,base:job.base,patch:job.patch,digest:job.digest}
+  }
+  function list(){return {reason,lastTick,jobs:jobs.filter(j=>j.repo===allowed).map(({id,issue,base,state,attempt,created,finished})=>({id,issue,base,state,attempt,created,finished}))}}
+  function prune(){
+    const keep=new Set(jobs.filter(j=>j.repo!==allowed||!j.finished||now()-j.finished<7*86400000).map(j=>j.id))
+    for(let i=jobs.length-1;i>=0;i--)if(keep.has(jobs[i].id))keep.add(jobs[i].parent);else jobs.splice(i,1)
+    save()
+  }
+  return {enqueue,tick,cancel,list,result,prune}
+}

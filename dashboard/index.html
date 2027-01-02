@@ -6,7 +6,24 @@
 <main>
 <form id="auth" class="box"><span class="label">ADMINISTRATION</span><h1>Anmelden</h1><p>Auf dem Server mit <code>sudo /opt/happy-codex/happy key</code> anzeigen.</p><input id="key" required type="password" autocomplete="current-password" placeholder="Zugangsschlüssel" aria-label="Zugangsschlüssel"><button class="primary">Anmelden →</button><p id="loginerror" role="alert"></p></form>
 <section id="desk" hidden>
-<nav id="tabs" aria-label="Verwaltung"><button data-page="local" class="active">Agenten</button><button data-page="cloud">Boat Cloud</button><button data-page="plugins">Plugins</button></nav>
+<nav id="tabs" aria-label="Verwaltung"><button data-page="local" class="active">Agenten</button><button data-page="operations">Betrieb</button><button data-page="cloud">Boat Cloud</button><button data-page="plugins">Plugins</button></nav>
+<section id="operations" hidden>
+<div class="row"><h1>Betrieb</h1><button id="sample">Neu messen</button></div>
+<div class="box"><div class="row"><strong id="fresh">Messung ausstehend</strong><small>Alle 10 Sekunden</small></div>
+<div id="signals" aria-live="polite"></div><p id="capacity"></p><p id="load"></p></div>
+<div class="split">
+<aside class="box"><h2>Issue auswählen</h2><form id="schedule">
+<label>Freigegebenes Projekt<input id="projectName" required placeholder="owner/repo" autocomplete="off"></label>
+<label>Issue-Nummern<input id="issues" required placeholder="12, 23" maxlength="100"></label>
+<label class="opt"><input id="spill" type="checkbox" disabled>Bei Überlast kostenpflichtige Boat-VM erlauben</label>
+<p>Nur die genannten offenen Issues. Lokale Codex-Aufträge können Modellkosten verursachen.</p>
+<button class="primary" id="scheduleButton" disabled>Auswahl bestätigen</button></form></aside>
+<article class="box"><div class="row"><h2>Aufträge</h2><button id="prune">Archiv bereinigen</button></div>
+<p id="jobStatus"></p><div id="localJobs"></div></article></div>
+<section class="box"><h2>Pull Request prüfen</h2><form id="inspectPr"><div class="row">
+<label>PR-Nummer<input id="prNumber" type="number" min="1" required></label><button>GitHub und Graphify lesen</button></div></form>
+<p>Prüfung im oben gewählten Projekt. Übernahme, Veröffentlichung und Merge erfolgen manuell.</p><div id="findings"></div></section>
+</section>
 <section id="cloud" hidden>
 <div class="row"><h1>Boat Cloud</h1><button id="reloadCloud">Aktualisieren</button></div>
 <div class="box">

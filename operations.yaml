@@ -1,0 +1,159 @@
+# Optional override. Use with either generated compose file.
+services:
+  dashboard:
+    environment:
+      JOB_PROJECT: "${JOB_PROJECT:?Select a project}"
+      OVERFLOW_PROJECT: "${OVERFLOW_PROJECT:-}"
+    secrets: [github-read]
+    volumes: ["joblink:/jobs:ro"]
+  jobs:
+    image: node:24-bookworm
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
+    cpus: 2
+    mem_limit: 3g
+    pids_limit: 256
+    networks: [jobs]
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      JOB_PROJECT: "${JOB_PROJECT:?Select a project}"
+      JOB_TEST: "${JOB_TEST:-npm}"
+    secrets: [github-read, codex-key]
+    volumes: ["joblink:/control"]
+    tmpfs: ["/scratch:mode=0711,size=1024m", "/tmp:mode=1777,size=256m"]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 022
+        if [ ! -e /opt/ready ]; then
+          npm install -g --ignore-scripts @openai/codex@0.180.0
+          touch /opt/ready
+        fi
+        cat >/opt/jobs.mjs <<'HAPPY_FILE'
+        // One dedicated worker per stack. No project/home/admin volume is mounted here.
+        import fs from 'node:fs'
+        import path from 'node:path'
+        import {spawn} from 'node:child_process'
+        import {randomUUID} from 'node:crypto'
+
+        export const project=s=>typeof s==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}$$/.test(s)&&!s.includes('..')
+        const owned=/^task-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$$/
+        // The supervisor alone writes the parent and the marker. Reap only on exclusive startup.
+        export function reap(root){
+          if(!fs.lstatSync(root).isDirectory())throw Error('root')
+          for(const entry of fs.readdirSync(root,{withFileTypes:true})){
+            if(!entry.isDirectory()||!owned.test(entry.name))continue
+            const dir=path.join(root,entry.name),mark=dir+'/.owner'
+            if(fs.existsSync(mark)&&fs.lstatSync(mark).isFile()&&fs.readFileSync(mark,'utf8')===entry.name)
+              fs.rmSync(dir,{recursive:true})
+          }
+        }
+        export async function isolated(root,run,owner){
+          const name='task-'+randomUUID(),dir=path.join(root,name),cwd=dir+'/repo',home=dir+'/home'
+          fs.mkdirSync(dir,{mode:0o711})
+          try{
+            fs.writeFileSync(dir+'/.owner',name,{flag:'wx',mode:0o600})
+            for(const d of [cwd,home]){
+              fs.mkdirSync(d,{mode:0o700})
+              if(owner)fs.chownSync(d,owner.uid,owner.gid)
+            }
+            return await run(cwd,home)
+          }finally{fs.rmSync(dir,{recursive:true,force:true,maxRetries:3})}
+        }
+        export function command(file,args,{cwd,env,signal,owner,input='',limit=0}){
+          signal.throwIfAborted()
+          return new Promise((resolve,reject)=>{
+            const child=spawn(file,args,{cwd,env,detached:true,...owner,stdio:['pipe',limit?'pipe':'ignore','ignore']})
+            let output=Buffer.alloc(0),overflow=false
+            const kill=()=>{if(child.pid)try{process.kill(-child.pid,'SIGKILL')}catch{}}
+            signal.addEventListener('abort',kill,{once:true})
+            child.stdin.on('error',()=>{});child.stdin.end(input)
+            child.stdout?.on('data',part=>{
+              if(output.length+part.length>limit){overflow=true;kill()}
+              else output=Buffer.concat([output,part])
+            })
+            child.once('error',reject)
+            child.once('exit',kill)
+            child.once('close',code=>{
+              signal.removeEventListener('abort',kill)
+              if(code!==0||overflow||signal.aborted)reject(Error('command'))
+              else resolve(output.toString('utf8'))
+            })
+          })
+        }
+        export function execute(job,{root,allowed,signal,apiKey,credential,owner,run=command,profile='npm'}){
+          if(!project(allowed)||job.repo!==allowed||!Number.isSafeInteger(job.issue)||job.issue<1||
+            !/^[a-f0-9]{40}$$/.test(job.base)||typeof job.text!=='string'||!job.text.trim()||job.text.length>24000||!apiKey)throw Error('job')
+          return isolated(root,async(cwd,home)=>{
+            const env={PATH:'/usr/local/bin:/usr/bin:/bin',HOME:home,TMPDIR:home,GIT_TERMINAL_PROMPT:'0',CI:'1'}
+            const opts={cwd,env,owner,signal}
+            const git=(...args)=>run('git',args,opts)
+            await git('init','-q')
+            const auth=credential?{GIT_CONFIG_COUNT:'1',GIT_CONFIG_KEY_0:'http.https://github.com/.extraHeader',
+              GIT_CONFIG_VALUE_0:'Authorization: Basic '+Buffer.from('x-access-token:'+credential).toString('base64')}:{}
+            await run('git',['fetch','--no-tags','--depth=1','https://github.com/'+allowed+'.git',job.base],{...opts,env:{...env,...auth}})
+            await git('checkout','--detach',job.base)
+            if(profile==='npm'&&fs.existsSync(cwd+'/package-lock.json')){
+              await run('npm',['ci','--ignore-scripts','--no-audit','--no-fund'],opts)
+            }
+            await run('codex',['exec','--ephemeral','--sandbox','workspace-write','-'],{
+              ...opts,input:job.text,env:{...env,CODEX_API_KEY:apiKey}})
+            // Stage exactly what will be handed off. A test that mutates tracked files invalidates the result.
+            await git('add','--all','--','.',':(exclude)node_modules',':(exclude)**/node_modules/**')
+            const patch=await run('git',['diff','--cached','--binary','--no-ext-diff'],{...opts,limit:262144})
+            if(!patch.trim())throw Error('empty')
+            if(profile==='npm')await run('npm',['test','--offline'],opts)
+            else if(profile==='node')await run('node',['--test'],opts)
+            else if(profile==='script')await run('bash',['tests/issue.sh'],opts)
+            else throw Error('profile')
+            await git('diff','--exit-code')
+            const after=await run('git',['diff','--cached','--binary','--no-ext-diff'],{...opts,limit:262144})
+            if(patch!==after)throw Error('modified')
+            return {patch,base:job.base,tested:true}
+          },owner)
+        }
+        HAPPY_FILE
+        cat >/opt/server.mjs <<'HAPPY_FILE'
+        import {execute,reap,project} from './jobs.mjs'
+        import http from 'node:http'
+        import fs from 'node:fs'
+        const socket='/control/jobs.sock',root='/scratch',owner={uid:10001,gid:10001}
+        const profile=process.env.JOB_TEST||'npm'
+        const allowed=process.env.JOB_PROJECT,apiKey=fs.readFileSync('/run/secrets/codex-key','utf8').trim(),credential=fs.readFileSync('/run/secrets/github-read','utf8').trim()
+        if(!project(allowed)||!apiKey||!['npm','node','script'].includes(profile))throw Error('Worker-Konfiguration fehlt')
+        reap(root)
+        fs.rmSync(socket,{force:true})
+        let active
+        const server=http.createServer(async(req,res)=>{
+          const reply=(status,obj)=>res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(obj))
+          if(req.method==='GET'&&req.url==='/ready')return reply(200,{ready:!active,project:allowed})
+          if(req.method!=='POST'||req.url!=='/run'||active)return reply(409,{})
+          const controller=new AbortController()
+          active=controller
+          res.on('close',()=>controller.abort())
+          try{
+            let raw=''
+            for await(const chunk of req.setEncoding('utf8')){raw+=chunk;if(raw.length>65536)throw Error()}
+            const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(1200000)])
+            const result=await execute(JSON.parse(raw),{root,allowed,signal,apiKey,credential,owner,profile})
+            reply(200,result)
+          }catch{reply(400,{error:'job failed'})}
+          finally{active=null}
+        })
+        server.listen(socket,()=>{fs.chownSync(socket,1000,1000);fs.chmodSync(socket,0o600)})
+        process.on('SIGTERM',()=>{active?.abort();server.close()})
+        HAPPY_FILE
+        exec node /opt/server.mjs
+networks:
+  jobs: {}
+volumes:
+  joblink: {}
+secrets:
+  github-read:
+    file: /etc/happy-operations/github-read
+  codex-key:
+    file: /etc/happy-operations/codex-key

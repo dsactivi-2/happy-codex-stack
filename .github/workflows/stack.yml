@@ -62,6 +62,8 @@ jobs:
           shellcheck -S warning install.sh publish.sh tests/check.sh
           shellcheck -S warning -s sh agent/start.sh scripts/service.sh
           bash tests/check.sh
+          bash tests/backup.sh
+          systemd-analyze verify backup/happy-backup.service backup/happy-backup.timer
   security:
     name: Code-Prüfung (ruff, Regelgruppe S)
     runs-on: ubuntu-latest

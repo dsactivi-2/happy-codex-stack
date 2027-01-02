@@ -3,10 +3,11 @@ import {randomUUID} from 'node:crypto'
 
 const active = new Set(['ready','idle','running'])
 const check = (condition,message) => { if(!condition) throw new BoatError(message) }
-export class BoatError extends Error {}
+export class BoatError extends Error {name='BoatError'}
 
 // Serialize mutations across tabs. A dedicated label scopes the list to this installation.
 export function boatService(root,request=fetch){
+  // Only the internal scheduler can create managed overflow leases.
   const file=root+'/boat.json'
   let cfg=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{
     scope:randomUUID(),max:2,minutes:30,budget:10,environment:'',key:''
@@ -50,17 +51,32 @@ export function boatService(root,request=fetch){
     return id
   }
   function record(job,id,queue){
+    const leases={...cfg.leases}
+    if(job.overflow)leases[id]={nonce:job.nonce,project:job.project,until:Date.now()+cfg.minutes*60000}
     const pending={...cfg.pending}
     if(job.text)pending[id]={text:job.text,until:Date.now()+240000}
-    save({...cfg,queue,pending,notice:'Auftrag '+job.nonce.slice(0,8)+' auf '+id})
+    save({...cfg,leases,queue,pending,notice:'Auftrag '+job.nonce.slice(0,8)+' auf '+id})
   }
   let busy=false
   // Mark a job before sending. A lost HTTP reply must not cause a second paid prompt.
   async function tick(){
-    if(busy||!cfg.key||(!Object.keys(cfg.pending||{}).length&&!cfg.queue?.length))return
+    if(busy||!cfg.key||(!Object.keys(cfg.pending||{}).length&&!cfg.queue?.length&&!Object.keys(cfg.leases||{}).length))return
     busy=true
     try{
       const {boxes,partial}=await list()
+      // Never stop an unrelated VM, including after id reuse or a partial listing.
+      for(const [id,lease] of Object.entries(cfg.leases||{})){
+        const vm=boxes.find(s=>s.id===id&&s.requestId===lease.nonce)
+        if(!vm||partial||!/^bx_[a-z0-9]{8}$/.test(id))continue
+        const over=boxes.every(s=>Number.isFinite(s.usd)&&s.usd>=0)&&boxes.reduce((n,s)=>n+s.usd,0)>=cfg.budget
+        const revoked=lease.project!==process.env.JOB_PROJECT||lease.project!==process.env.OVERFLOW_PROJECT
+        if(vm.state!=='archived'&&Date.now()<lease.until&&!over&&!revoked)continue
+        if(vm.state!=='archived')await api('/'+id+'/stop',{requireDiskRetention:true})
+        const leases={...cfg.leases},pending={...cfg.pending}
+        delete leases[id];delete pending[id]
+        save({...cfg,leases,pending,notice:'Cloud-Laufzeit beendet. Archiv prüfen.'})
+        return
+      }
       const queue=cfg.queue||[]
       if(queue.length){
         const [job,...rest]=queue
@@ -69,7 +85,11 @@ export function boatService(root,request=fetch){
           record(job,recovered.id,rest)
           return
         }
-        const complete=!partial&&boxes.every(s=>Number.isFinite(s.usd))
+        if(job.overflow&&(job.project!==process.env.OVERFLOW_PROJECT||job.project!==process.env.JOB_PROJECT)){
+          save({...cfg,queue:rest,notice:'Cloud-Freigabe entzogen'})
+          return
+        }
+        const complete=!partial&&boxes.every(s=>Number.isFinite(s.usd)&&s.usd>=0)
         if(Date.now()>job.until){
           save({...cfg,queue:rest,notice:'Wartezeit abgelaufen · '+job.nonce.slice(0,8)})
         }else if(complete&&boxes.reduce((sum,s)=>sum+s.usd,0)<cfg.budget&&
@@ -91,8 +111,9 @@ export function boatService(root,request=fetch){
         if(vm&&!active.has(vm.state)&&Date.now()<job.until&&!['error','archived','cancelled'].includes(vm.state))continue
         const pending={...cfg.pending},results={...cfg.results}
         delete pending[id]
-        const eligible=vm&&active.has(vm.state)&&Date.now()<job.until&&!partial&&
-          boxes.every(s=>Number.isFinite(s.usd))&&boxes.reduce((n,s)=>n+s.usd,0)<cfg.budget
+        const lease=cfg.leases?.[id]
+        const eligible=vm&&(!lease||vm.requestId===lease.nonce&&lease.project===process.env.JOB_PROJECT&&lease.project===process.env.OVERFLOW_PROJECT)&&active.has(vm.state)&&Date.now()<job.until&&!partial&&
+          boxes.every(s=>Number.isFinite(s.usd)&&s.usd>=0)&&boxes.reduce((n,s)=>n+s.usd,0)<cfg.budget
         results[id]=eligible?'Versand unbestätigt · Verlauf prüfen':'Nicht gesendet · Zeit, Status oder Limit prüfen'
         save({...cfg,pending,results})
         if(eligible){
@@ -103,9 +124,20 @@ export function boatService(root,request=fetch){
       }
     }finally{busy=false}
   }
+  function overflow(job){
+    check(!busy&&cfg.key&&cfg.environment&&job.repo&&job.repo===process.env.OVERFLOW_PROJECT&&
+      job.repo===process.env.JOB_PROJECT&&job.cloud===true,'Cloud nicht freigegeben')
+    check(typeof job.text==='string'&&job.text.length<=11500&&/^[a-f0-9-]{36}$/.test(job.id),'Auftrag prüfen')
+    if(cfg.managed?.includes(job.id))return
+    check(!cfg.queue?.length&&!Object.keys(cfg.pending||{}).length&&!Object.keys(cfg.leases||{}).length,'Cloud ausgelastet')
+    const text=`Nur in der freigegebenen Boat-Umgebung für ${job.repo} mit Basis ${job.base} arbeiten. Vor Änderungen Basis prüfen. Tests ausführen, Patch zur manuellen Übernahme bereitstellen, nichts pushen.\n${job.text}`
+    const task={nonce:job.id,project:job.repo,overflow:true,size:'small',text,until:Date.now()+240000}
+    save({...cfg,queue:[task],managed:[...(cfg.managed||[]).slice(-199),job.id]})
+  }
   const run=async b=>{
 
     const op=b.op
+    if(op==='disconnect'||op==='settings')check(!Object.keys(cfg.leases||{}).length,'Verwaltete VM zuerst stoppen')
     if(op==='disconnect'){
       check(!busy,'Aktion läuft')
       save({...cfg,key:'',pending:{},results:{},queue:[],notice:''})
@@ -141,7 +173,7 @@ export function boatService(root,request=fetch){
       const path='/'+b.id
       if(['create','fork','resume','prompt','queue'].includes(op)){
         check(b.confirm===true,'Kostenpflichtige Aktion bestätigen')
-        check(!partial&&boxes.every(s=>Number.isFinite(s.usd))&&total<budget,'Kosten unvollständig oder Monatsgrenze erreicht')
+        check(!partial&&boxes.every(s=>Number.isFinite(s.usd)&&s.usd>=0)&&total<budget,'Kosten unvollständig oder Monatsgrenze erreicht')
         if(op!=='prompt'&&op!=='queue')check(boxes.filter(s=>s.state!=='archived').length<max,'VM-Limit erreicht')
       }
       if(['create','fork','queue'].includes(op)){
@@ -202,5 +234,5 @@ export function boatService(root,request=fetch){
       return {ok:true}
     }finally{busy=false}
   }
-  return Object.assign(run,{tick})
+  return Object.assign(run,{tick,overflow})
 }

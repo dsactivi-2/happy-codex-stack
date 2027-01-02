@@ -1,3 +1,5 @@
+import {operations} from './operations.mjs'
+import {QueueError} from './queue.mjs'
 import {boatService,BoatError} from './boat.mjs'
 const boat=boatService(process.env.STATE_DIR||'/state')
 setInterval(()=>boat.tick().catch(()=>{}),10000).unref()
@@ -24,6 +26,13 @@ function bridge(node,body){
     req.setTimeout(18000,()=>req.destroy(Error('Timeout'))).on('error',reject).end(JSON.stringify(body))
   })
 }
+const telemetryFile=process.env.TELEMETRY_FILE||'/run/secrets/telemetry-read'
+const telemetry=fs.existsSync(telemetryFile)?fs.readFileSync(telemetryFile,'utf8').trim():''
+const access='/run/secrets/github-read'
+const ops=operations({root:process.env.STATE_DIR||'/state',allowed:process.env.JOB_PROJECT,
+  token:fs.existsSync(access)?fs.readFileSync(access,'utf8').trim():'',
+  cloudProject:process.env.OVERFLOW_PROJECT,boat,bridge})
+setInterval(()=>ops.tick().catch(()=>console.error('Warteschlange prüfen')),5000).unref()
 const allowed=new Set(['plugins','pair','messages','new','send','abort','project'])
 http.createServer(async(req,res)=>{
   const json=(status,value)=>res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(value))
@@ -37,6 +46,12 @@ http.createServer(async(req,res)=>{
       res.setHeader('content-type',({'index.html':'text/html','style.css':'text/css','app.js':'text/javascript'})[asset]+'; charset=utf-8')
       return res.end(assets.get(asset))
     }
+    if(req.method==='GET'&&req.url==='/control/telemetry'){
+      if(!/^[a-zA-Z0-9_-]{40,128}$/.test(telemetry)||telemetry===key)return json(404,{})
+      const expected=Buffer.from('Bearer '+telemetry),provided=Buffer.from(req.headers.authorization||'')
+      if(expected.length!==provided.length||!timingSafeEqual(expected,provided))return json(401,{})
+      return json(200,await ops.action({op:'telemetry'}))
+    }
     if(req.url!=='/control/api'||req.method!=='POST')return json(404,{})
     const supplied=Buffer.from(req.headers.authorization||'')
     const expected=Buffer.from('Bearer '+key)
@@ -45,6 +60,10 @@ http.createServer(async(req,res)=>{
     let s=''
     for await(const chunk of req.setEncoding('utf8')){s+=chunk;if(s.length>65536)return json(413,{})}
     const b=JSON.parse(s)
+    if(b.action==='operations'){
+      try{return json(200,await ops.action(b))}
+      catch(e){return json(400,{error:e instanceof QueueError?e.message:'Betriebsstatus oder Projektzugang prüfen'})}
+    }
     if(b.action==='boat'){
       try{return json(200,await boat(b))}
       catch(e){return json(400,{error:e instanceof BoatError?e.message:'Boat nicht erreichbar. Vor erneutem Start Status prüfen.'})}

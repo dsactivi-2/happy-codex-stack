@@ -1,0 +1,28 @@
+import {execute,reap,project} from './jobs.mjs'
+import http from 'node:http'
+import fs from 'node:fs'
+const socket='/control/jobs.sock',root='/scratch',owner={uid:10001,gid:10001}
+const profile=process.env.JOB_TEST||'npm'
+const allowed=process.env.JOB_PROJECT,apiKey=fs.readFileSync('/run/secrets/codex-key','utf8').trim(),credential=fs.readFileSync('/run/secrets/github-read','utf8').trim()
+if(!project(allowed)||!apiKey||!['npm','node','script'].includes(profile))throw Error('Worker-Konfiguration fehlt')
+reap(root)
+fs.rmSync(socket,{force:true})
+let active
+const server=http.createServer(async(req,res)=>{
+  const reply=(status,obj)=>res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(obj))
+  if(req.method==='GET'&&req.url==='/ready')return reply(200,{ready:!active,project:allowed})
+  if(req.method!=='POST'||req.url!=='/run'||active)return reply(409,{})
+  const controller=new AbortController()
+  active=controller
+  res.on('close',()=>controller.abort())
+  try{
+    let raw=''
+    for await(const chunk of req.setEncoding('utf8')){raw+=chunk;if(raw.length>65536)throw Error()}
+    const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(1200000)])
+    const result=await execute(JSON.parse(raw),{root,allowed,signal,apiKey,credential,owner,profile})
+    reply(200,result)
+  }catch{reply(400,{error:'job failed'})}
+  finally{active=null}
+})
+server.listen(socket,()=>{fs.chownSync(socket,1000,1000);fs.chmodSync(socket,0o600)})
+process.on('SIGTERM',()=>{active?.abort();server.close()})

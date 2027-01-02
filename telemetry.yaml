@@ -1,0 +1,7 @@
+# Optional read-only telemetry credential for an external poller.
+services:
+  dashboard:
+    secrets: [telemetry-read]
+secrets:
+  telemetry-read:
+    file: /etc/happy-operations/telemetry-read

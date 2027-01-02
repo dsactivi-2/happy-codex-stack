@@ -66,12 +66,15 @@ export function accounts({home,call,role,restart,request=fetch}){
       return {url:'https://openrouter.ai/auth?code_challenge='+challenge+'&code_challenge_method=S256&key_label=Happy%20Hub',acceptsCode:true}
     }
     check(b.confirm===true)
-    if(b.op==='remove')delete stored[id]
-    else{
+    let update
+    if(b.op!=='remove'){
       check(validModel(b.model),'invalid_model')
       let key
       if(b.op==='code'&&id==='openrouter'){
         check(flow&&flow.expires>Date.now(),'login_expired')
+        // Validate against the public catalog before creating a real key.
+        const catalog=await vendor(v.base+'/models')
+        check(catalog.data?.some(m=>m.id===b.model),'invalid_model')
         const verifier=flow.verifier
         const data=await vendor(v.base+'/auth/keys',{method:'POST',headers:{'content-type':'application/json'},
           body:JSON.stringify({code:secret(b.code),code_verifier:verifier,code_challenge_method:'S256'})})
@@ -80,22 +83,27 @@ export function accounts({home,call,role,restart,request=fetch}){
       }else{
         check(b.op==='save')
         key=secret(b.secret||stored[id]?.key)
+        const headers={authorization:'Bearer '+key}
+        if(id==='openrouter')await vendor(v.base+'/key',{headers})
+        const result=await vendor(v.base+'/models',{headers})
+        check(result.data?.some(m=>m.id===b.model),'invalid_model')
       }
-      const headers={authorization:'Bearer '+key}
-      if(id==='openrouter')await vendor(v.base+'/key',{headers})
-      const result=await vendor(v.base+'/models',{headers})
-      check(result.data?.some(m=>m.id===b.model),'invalid_model')
-      stored[id]={key,model:b.model}
+      update={key,model:b.model}
     }
+    // One bridge process per hub volume. Merge synchronously after all network I/O.
+    const latest=read()
+    if(update)latest[id]=update
+    else delete latest[id]
     const temp=file+'.'+randomBytes(12).toString('hex')
     try{
-      fs.writeFileSync(temp,JSON.stringify(stored),{mode:0o600,flag:'wx'})
+      fs.writeFileSync(temp,JSON.stringify(latest),{mode:0o600,flag:'wx'})
       fs.renameSync(temp,file)
     }finally{fs.rmSync(temp,{force:true})}
     restart()
     return {restart:true}
   }
   return {configure,async handle(b){
+    if(b.op==='status')return action(b)
     check(!busy,'request_busy')
     busy=true
     try{return await action(b)}finally{busy=false}

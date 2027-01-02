@@ -60,13 +60,14 @@ test('Hub validates model, uses single-use PKCE and keeps keys out of responses'
       assert.equal(createHash('sha256').update(code_verifier).digest('base64url'),challenge)
       return Response.json({key:'secret-key'})
     }
-    assert.equal(opts.headers.authorization,'Bearer secret-key')
+    if(!url.startsWith('https://openrouter.ai/')||opts.headers)assert.equal(opts.headers.authorization,'Bearer secret-key')
     return Response.json({data:[{id:'model'}]})
   }
   const {handle}=accounts({home,role:'hub',request,restart:()=>restarts++})
   const auth=await handle({provider:'openrouter',op:'start'})
   challenge=new URL(auth.url).searchParams.get('code_challenge')
   const b={provider:'openrouter',op:'code',code:'test-code',model:'model',confirm:true}
+  await assert.rejects(handle({...b,model:'unknown'}),/invalid_model/)
   await assert.rejects(handle(b),/offline/)
   offline=false
   assert.deepEqual(await handle(b),{restart:true})
@@ -86,4 +87,18 @@ test('Status reaches the daemon token lookup even without the pairing module',t=
   const result=spawnSync(process.execPath,[home+'/manage.mjs','status'],{env:{HOME:home},encoding:'utf8'})
   assert.equal(result.status,1)
   assert.match(result.stderr,/ENOENT.*agent[/]token/)
+})
+
+test('Independent handlers merge overlapping saves and allow status during validation',async t=>{
+  const home=fs.mkdtempSync(os.tmpdir()+'/happy-parallel-')
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}))
+  const options={home,role:'hub',restart(){},call:async()=>({providerSignIn:{account:{}}}),
+    request:async()=>Response.json({data:[{id:'model'}]})}
+  const first=accounts(options),second=accounts(options)
+  const save={op:'save',confirm:true,model:'model',secret:'test-secret'}
+  const pending=first.handle({...save,provider:'openrouter'})
+  const status=first.handle({op:'status',provider:'codex'})
+  await Promise.all([pending,second.handle({...save,provider:'mistral'})])
+  assert.equal((await status).linked,true)
+  for(const provider of ['openrouter','mistral'])assert.ok((await first.handle({op:'status',provider})).linked)
 })

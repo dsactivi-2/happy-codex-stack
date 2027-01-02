@@ -67,7 +67,15 @@ export function boatService(root,request=fetch){
       // Never stop an unrelated VM, including after id reuse or a partial listing.
       for(const [id,lease] of Object.entries(cfg.leases||{})){
         const vm=boxes.find(s=>s.id===id&&s.requestId===lease.nonce)
-        if(!vm||partial||!/^bx_[a-z0-9]{8}$/.test(id))continue
+        if(partial||!/^bx_[a-z0-9]{8}$/.test(id))continue
+        if(!vm){
+          // Allow for eventual consistency. Never act on an absent or reused ID.
+          if(!Number.isFinite(lease.until)||Date.now()<lease.until)continue
+          const leases={...cfg.leases},pending={...cfg.pending}
+          delete leases[id];delete pending[id]
+          save({...cfg,leases,pending,notice:'Reservierung abgelaufen · VM nicht bestätigt, Anbieter prüfen'})
+          return
+        }
         const over=boxes.every(s=>Number.isFinite(s.usd)&&s.usd>=0)&&boxes.reduce((n,s)=>n+s.usd,0)>=cfg.budget
         const revoked=lease.project!==process.env.JOB_PROJECT||lease.project!==process.env.OVERFLOW_PROJECT
         if(vm.state!=='archived'&&Date.now()<lease.until&&!over&&!revoked)continue

@@ -12,11 +12,8 @@ const text=s=>!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/
 const maxPatch=262144
 const author='Happy Dashboard', email='dashboard@users.noreply.github.com'
 
-// Only source files with simple, unambiguous paths. Never rely on patch headers for policy.
-export function source(path){
-  if(path.length>200||!/^(src|lib|app|test|tests)\/(?:[a-zA-Z0-9_][a-zA-Z0-9_-]*\/){0,10}[a-zA-Z0-9_][a-zA-Z0-9_-]*(?:\.(?:test|spec))?\.(?:[cm]?js|jsx|tsx?|py|go|rs|java)$/.test(path))return false
-  return !path.split(/[/.]/).some(part=>/config|manifest|workflow|jenkins|docker|makefile|^(_*ci|cd|build|dist|vendor|node_modules|scripts?|hooks?|agent[s]?|instructions|claude|copilot|cursor|gemini|package|setup|conftest|sitecustomize|usercustomize|gulpfile|gruntfile|procfile|pipeline[s]?|deploy|release|bootstrap|middleware|instrumentation|proxy)$/i.test(part))
-}
+import {sensitive,source} from './safety.mjs'
+export {source}
 
 // Keep Git and its HTTPS helper in one cancellable process group. Discard all
 // diagnostics, including any data returned by the remote or copied from a patch.
@@ -90,7 +87,7 @@ export async function publish({repo,repoId,issue,base,defaultBranch,branch,patch
   check(typeof branch==='string'&&branch!==defaultBranch&&branch.startsWith(`happy/issues/${issue}-`)&&
     /^happy\/issues\/[1-9]\d*-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(branch))
   check(pr==null||positive(pr))
-  check(typeof patch==='string'&&patch.length>0&&Buffer.byteLength(patch)<=maxPatch&&patch.isWellFormed()&&text(patch)&&
+  check(typeof patch==='string'&&!sensitive(patch,[writeToken])&&patch.length>0&&Buffer.byteLength(patch)<=maxPatch&&patch.isWellFormed()&&text(patch)&&
     !/^GIT binary patch$/m.test(patch)&&createHash('sha256').update(patch).digest('hex')===digest)
   check(typeof guard==='function'&&typeof writeToken==='string'&&/^[\x21-\x7e]+$/.test(writeToken))
   const local=transport!==undefined
@@ -108,7 +105,7 @@ export async function publish({repo,repoId,issue,base,defaultBranch,branch,patch
     check(response.status===(data?201:200))
     return response.json()
   }
-  const same=r=>r?.id===repoId&&r.full_name===repo
+  const same=r=>r?.id===repoId&&typeof r.full_name==='string'&&r.full_name.toLowerCase()===repo.toLowerCase()
   function verifyPull(p,head){
     check(positive(p.number)&&(pr==null||p.number===pr)&&p.state==='open'&&p.merged===false&&
       same(p.head?.repo)&&p.head.ref===branch&&p.head.sha===head&&same(p.base?.repo)&&p.base.ref===defaultBranch)

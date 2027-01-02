@@ -55,3 +55,15 @@ test('revoked project cannot send an already queued prompt after restart',async 
   await b.tick();delete process.env.OVERFLOW_PROJECT
   await boatService(root,api).tick();assert.equal(prompts,0);assert.equal(stops,1)
 })
+
+test('only a complete listing after expiry releases a missing managed VM and its pending prompt',async t=>{
+  const root=fs.mkdtempSync(os.tmpdir()+'/missing-'),id='bx_abcdef23',file=root+'/boat.json'
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}))
+  let partial=true
+  const api=async(url,o)=>{assert.equal(o.method,'GET');return Response.json({sandboxes:[],pageInfo:{hasMore:partial}})}
+  const seed=until=>fs.writeFileSync(file,JSON.stringify({scope:randomUUID(),key:'fake',leases:{[id]:{nonce:randomUUID(),until}},pending:{[id]:{until:Date.now()+30000}}}))
+  seed(Date.now()+30000);const current=boatService(root,api);partial=false;await current.tick();await assert.rejects(current({op:'disconnect'}))
+  seed(1);const expired=boatService(root,api);partial=true;await expired.tick();await assert.rejects(expired({op:'disconnect'}))
+  partial=false;await expired.tick();const state=JSON.parse(fs.readFileSync(file));assert.deepEqual(state.leases,{});assert.deepEqual(state.pending,{})
+  await expired({op:'disconnect'})
+})

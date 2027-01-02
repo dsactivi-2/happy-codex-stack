@@ -38,7 +38,7 @@ test('synthetic git repository, actual diff and test gate, credential separation
       if(args[0]==='index-pack')return
       assert.equal(opts.env.GIT_CONFIG_VALUE_0,undefined)
       if(args[0]==='checkout')return
-      if(file==='codex'){assert.ok(opts.env.CODEX_API_KEY);fs.writeFileSync(opts.cwd+'/result.txt','example');return}
+      if(file==='codex'){assert.equal(opts.env.CODEX_API_KEY,undefined);assert.ok(opts.env.HAPPY_BROKER_TOKEN);assert.ok(!JSON.stringify([opts.env,args,opts.input]).includes('fixture'));fs.writeFileSync(opts.cwd+'/result.txt','example');return}
       assert.equal(opts.env.CODEX_API_KEY,undefined)
       if(file==='npm')return command(process.execPath,['-e',`process.exit(${Number(failure)})`],opts)
       return command(file,args,opts)
@@ -102,5 +102,24 @@ test('reject test failure, wrong base, oversized patch and disabled worker',asyn
   for(const response of [null,{tested:false},{tested:true,base:'wrong',patch:'x'},{tested:true,base:'a'.repeat(40),patch:'x'.repeat(262145)}]){
     const root=dir(t),j=create(),q=scheduler({root,allowed,sample:stats,run:async task=>task?response:response===null?null:ready})
     q.enqueue(j);await q.tick();assert.equal(q.list().jobs[0].state,response===null?'waiting':'failed');assert.throws(()=>q.result(j.id))
+  }
+})
+
+test('synthetic model credential or temporary broker access cannot be handed off by the CLI',async t=>{
+  const root=dir(t),signal=AbortSignal.timeout(5000),apiKey='simulated-only-access'
+  for(const kind of ['prompt','short','encoded']){
+    let calls=0
+    const run=async(file,args,opts)=>{
+      if(args[0]==='index-pack'||args[0]==='checkout')return
+      if(file==='codex'){
+        calls++;assert.ok(!JSON.stringify([opts.env,opts.input,args]).includes(apiKey))
+        fs.writeFileSync(opts.cwd+'/result.txt',kind==='short'?opts.env.HAPPY_BROKER_TOKEN:Buffer.from(apiKey).toString('base64'));return
+      }
+      if(file==='npm')assert.fail('must reject before tests')
+      return command(file,args,opts)
+    }
+    const job=create();if(kind==='prompt')job.text+=apiKey
+    await assert.rejects(async()=>execute(job,{root,allowed,signal,apiKey,pack:Buffer.from('PACK'),run}),/input|patch/)
+    assert.equal(calls,kind==='prompt'?0:1);assert.deepEqual(fs.readdirSync(root),[])
   }
 })

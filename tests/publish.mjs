@@ -142,3 +142,11 @@ test('guard stops each mutation independently and an ambiguous POST is never ret
   await assert.rejects(other.run(),e=>e.message==='Veröffentlichung prüfen')
   assert.ok(other.current());assert.equal(other.events.filter(e=>e==='POST /pulls').length,1)
 })
+
+test('reject credential-shaped patch bytes before any request and verify canonical GitHub casing by ID',async t=>{
+  const {run,change,mock,events,current}=setup(t)
+  for(const value of ['fixture-only','sk-proj-'+'f'.repeat(32),'github_pat_'+'g'.repeat(24)])await assert.rejects(run(change('src/index.js',value+'\n')))
+  assert.deepEqual(events,[]);assert.equal(current(),'')
+  mock.project={...mock.project,full_name:repo.toUpperCase()}
+  assert.equal((await run()).number,73)
+})

@@ -105,7 +105,7 @@ services:
       - |
 '''+block('cd /tmp\nsh -ec "$1"\n'+''.join(writefile(f,'dashboard/'+f) for f in ['operations.mjs','queue.mjs','review.mjs','health.mjs','runners.mjs','desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
     # Keep both shell arguments below Linux's per-argument limit.
-    yaml+="      - dashboard\n      - |\n"+block(''.join(writefile(f,'dashboard/'+f) for f in ['graphify.mjs','discover.mjs','publish.mjs','cycle.mjs','source.mjs']),8)
+    yaml+="      - dashboard\n      - |\n"+block(''.join(writefile(f,'dashboard/'+f) for f in ['progress.mjs','safety.mjs','graphify.mjs','discover.mjs','publish.mjs','cycle.mjs','source.mjs']),8)
     relay=read('scripts/relay.yaml')
     if prebuilt:
         relay='''  happy:
@@ -165,6 +165,7 @@ services:
     image: node:24-bookworm
     environment:
       JOB_REPOSITORY_ID: "${JOB_REPOSITORY_ID:-}"
+      JOB_REQUIRED_CHECKS: "${JOB_REQUIRED_CHECKS:-}"
       JOB_PROJECT: "${JOB_PROJECT:?Select a project}"
       OVERFLOW_PROJECT: "${OVERFLOW_PROJECT:-}"
     secrets: [github-read]
@@ -192,11 +193,12 @@ services:
     command:
       - |
 """ + block("""umask 022
+mkdir -p /opt/worker /opt/dashboard
 if [ ! -e /opt/ready ]; then
   npm install -g --ignore-scripts @openai/codex@0.180.0
   touch /opt/ready
 fi
-""" + writefile('/opt/jobs.mjs','worker/jobs.mjs') + writefile('/opt/server.mjs','worker/server.mjs') + 'exec node /opt/server.mjs', 8) + """networks:
+""" + writefile('/opt/dashboard/safety.mjs','dashboard/safety.mjs') + ''.join(writefile('/opt/worker/'+f,'worker/'+f) for f in ['broker.mjs','jobs.mjs','server.mjs']) + 'exec node /opt/worker/server.mjs', 8) + """networks:
   jobs: {}
 volumes:
   joblink: {}

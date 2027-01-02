@@ -30,8 +30,12 @@ const telemetryFile=process.env.TELEMETRY_FILE||'/run/secrets/telemetry-read'
 const telemetry=fs.existsSync(telemetryFile)?fs.readFileSync(telemetryFile,'utf8').trim():''
 const access='/run/secrets/github-read'
 const writeAccess='/run/secrets/github-publish'
+function requiredChecks(raw){
+  try{const names=JSON.parse(raw);return Array.isArray(names)?names:[]}catch{return []}
+}
 const ops=operations({root:process.env.STATE_DIR||'/state',allowed:process.env.JOB_PROJECT,
   token:fs.existsSync(access)?fs.readFileSync(access,'utf8').trim():'',
+  requiredChecks:requiredChecks(process.env.JOB_REQUIRED_CHECKS),
   repoId:Number(process.env.JOB_REPOSITORY_ID),writer:{repo:process.env.PUBLISH_PROJECT,id:Number(process.env.PUBLISH_REPOSITORY_ID),
     token:fs.existsSync(writeAccess)?fs.readFileSync(writeAccess,'utf8').trim():''},
   cloudProject:process.env.OVERFLOW_PROJECT,boat,bridge})

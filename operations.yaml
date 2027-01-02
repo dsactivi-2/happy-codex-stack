@@ -4,6 +4,7 @@ services:
     image: node:24-bookworm
     environment:
       JOB_REPOSITORY_ID: "${JOB_REPOSITORY_ID:-}"
+      JOB_REQUIRED_CHECKS: "${JOB_REQUIRED_CHECKS:-}"
       JOB_PROJECT: "${JOB_PROJECT:?Select a project}"
       OVERFLOW_PROJECT: "${OVERFLOW_PROJECT:-}"
     secrets: [github-read]
@@ -31,12 +32,198 @@ services:
     command:
       - |
         umask 022
+        mkdir -p /opt/worker /opt/dashboard
         if [ ! -e /opt/ready ]; then
           npm install -g --ignore-scripts @openai/codex@0.180.0
           touch /opt/ready
         fi
-        cat >/opt/jobs.mjs <<'HAPPY_FILE'
+        cat >/opt/dashboard/safety.mjs <<'HAPPY_FILE'
+        // Only source files with simple, unambiguous paths. Never rely on patch headers for policy.
+        export function source(path){
+          if(path.length>200||!/^(src|lib|app|test|tests)\/(?:[a-zA-Z0-9_][a-zA-Z0-9_-]*\/){0,10}[a-zA-Z0-9_][a-zA-Z0-9_-]*(?:\.(?:test|spec))?\.(?:[cm]?js|jsx|tsx?|py|go|rs|java)$$/.test(path))return false
+          return !path.split(/[/.]/).some(part=>/config|manifest|workflow|jenkins|docker|makefile|^(_*ci|cd|build|dist|vendor|node_modules|scripts?|hooks?|agent[s]?|instructions|claude|copilot|cursor|gemini|package|setup|conftest|sitecustomize|usercustomize|gulpfile|gruntfile|procfile|pipeline[s]?|deploy|release|bootstrap|middleware|instrumentation|proxy)$$/i.test(part))
+        }
+
+        // Defense in depth. Unknown credentials cannot be reliably identified by pattern.
+        export function sensitive(text,keys=[]){
+          if(typeof text!=='string')return true
+          if(/(?:\bsk-(?:proj-|svcacct-)?[\w-]{15,}|\b(?:gh[pousr]_|github_pat_)[\w-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[^\s]{8,}|\b(?:[\w-]*(?:api[_-]?key|token|password|secret))\s*[:=]\s*["']?[A-Za-z0-9+/_.=-]{8,})/i.test(text))return true
+          return keys.some(key=>typeof key==='string'&&key&&[key,Buffer.from(key).toString('base64'),Buffer.from(key).toString('hex'),encodeURIComponent(key)].some(value=>text.includes(value)))
+        }
+        export function diagnosis(value){
+          if(!value||!['assertion','syntax','module','types','tests'].includes(value.category))return null
+          const {category,path,line,failed}=value
+          if(!Number.isInteger(failed)||failed<1||failed>100000)return null
+          if(path===undefined&&line===undefined)return {category,failed}
+          if(typeof path!=='string'||!source(path)||!Number.isInteger(line)||line<1||line>9999999)return null
+          return {category,failed,path,line}
+        }
+        HAPPY_FILE
+        cat >/opt/worker/broker.mjs <<'HAPPY_FILE'
+        import http from 'node:http'
+        import https from 'node:https'
+        import {randomBytes,timingSafeEqual} from 'node:crypto'
+        import {once} from 'node:events'
+
+        const endpoint='https://api.openai.com/v1/responses'
+        const limits={timeoutMs:1200000,maxRequests:64,maxRequestBytes:8*1024*1024,maxResponseBytes:16*1024*1024}
+
+        function options(host,token,signal){
+          const config=[
+            'model_provider="happy"',
+            'model_providers.happy.name="Happy"',
+            `model_providers.happy.base_url="http://$${host}/v1"`,
+            'model_providers.happy.wire_api="responses"',
+            'model_providers.happy.env_key="HAPPY_BROKER_TOKEN"',
+            'model_providers.happy.requires_openai_auth=false',
+            'model_providers.happy.supports_websockets=false',
+            'shell_environment_policy.exclude=["HAPPY_BROKER_TOKEN"]'
+          ]
+          return {args:config.flatMap(value=>['-c',value]),env:{HAPPY_BROKER_TOKEN:token},signal}
+        }
+
+        function authorized(req,host,token){
+          const auth=req.headersDistinct.authorization
+          if(req.headers.host!==host||req.headersDistinct.host?.length!==1||auth?.length!==1)return false
+          const expected=Buffer.from('Bearer '+token),actual=Buffer.from(auth[0],'latin1')
+          return actual.length===expected.length&&timingSafeEqual(actual,expected)
+        }
+
+        function fail(res,status){
+          if(res.destroyed||res.headersSent)return res.destroy()
+          res.writeHead(status,{'content-type':'application/json','connection':'close'}).end('{}')
+        }
+
+        // Rebuild JSON so escaped strings cannot smuggle the local bearer into model input.
+        async function readInput(req,limit,privateText){
+          const chunks=[]
+          let size=0
+          for await(const chunk of req.iterator({destroyOnReturn:false})){
+            size+=chunk.length
+            if(size>limit)return null
+            chunks.push(chunk)
+          }
+          const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)))
+          if(value?.stream!==true||typeof value.model!=='string'||!value.model||
+            !(Array.isArray(value.input)||typeof value.input==='string')||value.background)throw Error()
+          value.store=false
+          const body=JSON.stringify(value)
+          if(privateText(body))throw Error()
+          return Buffer.byteLength(body)>limit?null:body
+        }
+
+        // Never reuse a client URL, headers, proxy settings or connection for the authenticated hop.
+        function post(body,apiKey,signal){
+          return new Promise((resolve,reject)=>{
+            const request=https.request(endpoint,{
+              method:'POST',agent:false,rejectUnauthorized:true,signal,
+              headers:{authorization:'Bearer '+apiKey,'content-type':'application/json',
+                accept:'text/event-stream','content-length':Buffer.byteLength(body)}
+            },resolve)
+            request.on('error',reject)
+            request.setTimeout(120000,()=>request.destroy())
+            request.end(body)
+          })
+        }
+
+        // Parse complete SSE events before releasing them. Even a 200 stream can contain API errors.
+        async function stream(upstream,res,limit,privateText,signal){
+          if(upstream.statusCode!==200||!/^text\/event-stream(?:\s*;|$$)/i.test(upstream.headers['content-type']||'')||
+            upstream.headers['content-encoding'])throw Error()
+          const decoder=new TextDecoder('utf-8',{fatal:true})
+          let pending='',size=0,completed=false
+          for await(const chunk of upstream){
+            size+=chunk.length
+            if(size>limit)throw Error()
+            const frames=(pending+decoder.decode(chunk,{stream:true})).split(/\r?\n\r?\n/)
+            pending=frames.pop()
+            for(const frame of frames){
+              const data=frame.split(/\r?\n/).filter(line=>line.startsWith('data:')).map(line=>line.slice(5)).join('\n').trim()
+              if(!data||data==='[DONE]')continue
+              const event=JSON.parse(data)
+              if(typeof event?.type!=='string'||!/^response\.[a-z0-9_.-]+$$/.test(event.type)||
+                event.type==='response.failed'||event.error||event.response?.error||event.response?.status==='failed')throw Error()
+              const output=JSON.stringify(event)
+              if(privateText(output))throw Error()
+              if(!res.headersSent)res.writeHead(200,{'content-type':'text/event-stream','connection':'close'})
+              if(!res.write(`event: $${event.type}\ndata: $${output}\n\n`))await once(res,'drain',{signal})
+              if(event.type==='response.completed')completed=true
+            }
+          }
+          if(!completed||pending.trim()||decoder.decode())throw Error()
+          res.end()
+        }
+
+        export async function withModel({apiKey,signal,...settings},callback){
+          if(typeof apiKey!=='string'||!/^[A-Za-z0-9._-]{1,512}$$/.test(apiKey)||signal?.aborted)throw Error('model')
+          const bounds={...limits}
+          for(const [key,value] of Object.entries(settings)){
+            if(!Object.hasOwn(limits,key)||!Number.isSafeInteger(value)||value<1||value>limits[key])throw Error('model')
+            bounds[key]=value
+          }
+          const token=randomBytes(32).toString('hex')
+          const privateText=text=>text.includes(token)||text.includes(apiKey)
+          const lifetime=new AbortController()
+          const active=signal?AbortSignal.any([signal,lifetime.signal]):lifetime.signal
+          let host,busy=false,count=0,closed,timer
+          async function handle(req,res){
+            if(active.aborted||!authorized(req,host,token))return fail(res,403)
+            if(req.method!=='POST'||req.url!=='/v1/responses')return fail(res,404)
+            if(req.headersDistinct['content-type']?.length!==1||!/^application\/json(?:\s*;\s*charset=utf-8)?$$/i.test(req.headers['content-type'])||
+              req.headers['content-encoding']!==undefined)return fail(res,415)
+            if(busy||count>=bounds.maxRequests)return fail(res,429)
+            count++
+            busy=true
+            const client=new AbortController()
+            const current=AbortSignal.any([client.signal,active])
+            res.once('close',()=>client.abort())
+            let upstream
+            try{
+              const body=await readInput(req,bounds.maxRequestBytes,privateText)
+              if(body===null)return fail(res,413)
+              current.throwIfAborted()
+              upstream=await post(body,apiKey,current)
+              await stream(upstream,res,bounds.maxResponseBytes,privateText,current)
+            }finally{
+              upstream?.destroy()
+              busy=false
+            }
+          }
+          const server=http.createServer({maxHeaderSize:16384,requestTimeout:30000,headersTimeout:10000},
+            (req,res)=>handle(req,res).catch(()=>fail(res,502)))
+          server.maxConnections=8
+          server.maxRequestsPerSocket=1
+          server.on('clientError',(_,socket)=>socket.destroy())
+          server.on('error',()=>lifetime.abort())
+          function stop(){
+            closed??=new Promise(resolve=>{
+              server.close(()=>resolve())
+              server.closeAllConnections()
+            })
+            return closed
+          }
+          try{
+            server.listen(0,'127.0.0.1')
+            await once(server,'listening')
+            host='127.0.0.1:'+server.address().port
+            active.throwIfAborted()
+            active.addEventListener('abort',stop,{once:true})
+            timer=setTimeout(()=>lifetime.abort(),bounds.timeoutMs)
+            const result=await callback(options(host,token,active))
+            active.throwIfAborted()
+            return result
+          }catch{throw Error('model')}
+          finally{
+            clearTimeout(timer)
+            lifetime.abort()
+            await stop()
+          }
+        }
+        HAPPY_FILE
+        cat >/opt/worker/jobs.mjs <<'HAPPY_FILE'
         // One dedicated worker per stack. No project/home/admin volume is mounted here.
+        import {withModel} from './broker.mjs'
+        import {sensitive,source,diagnosis} from '../dashboard/safety.mjs'
         import fs from 'node:fs'
         import path from 'node:path'
         import {spawn} from 'node:child_process'
@@ -66,30 +253,43 @@ services:
             return await run(cwd,home)
           }finally{fs.rmSync(dir,{recursive:true,force:true,maxRetries:3})}
         }
-        export function command(file,args,{cwd,env,signal,owner,input='',limit=0}){
+        export function command(file,args,{cwd,env,signal,owner,input='',limit=0,diagnose=false}){
           signal.throwIfAborted()
           return new Promise((resolve,reject)=>{
-            const child=spawn(file,args,{cwd,env,detached:true,...owner,stdio:['pipe',limit?'pipe':'ignore','ignore']})
+            const child=spawn(file,args,{cwd,env,detached:true,...owner,stdio:['pipe',limit||diagnose?'pipe':'ignore',diagnose?'pipe':'ignore']})
             let output=Buffer.alloc(0),overflow=false
             const kill=()=>{if(child.pid)try{process.kill(-child.pid,'SIGKILL')}catch{}}
             signal.addEventListener('abort',kill,{once:true})
             child.stdin.on('error',()=>{});child.stdin.end(input)
-            child.stdout?.on('data',part=>{
+            const capture=part=>{
+              if(diagnose){output=Buffer.concat([output,part]).subarray(-65536);return}
               if(output.length+part.length>limit){overflow=true;kill()}
               else output=Buffer.concat([output,part])
-            })
+            }
+            child.stdout?.on('data',capture);child.stderr?.on('data',capture)
             child.once('error',reject)
             child.once('exit',kill)
             child.once('close',code=>{
               signal.removeEventListener('abort',kill)
-              if(code!==0||overflow||signal.aborted)reject(Error('command'))
+              if(code===1&&diagnose&&!signal.aborted)reject(Object.assign(Error('test'),{diagnostic:parseFailure(output.toString('utf8'),cwd)}))
+              else if(code!==0||overflow||signal.aborted)reject(Error('command'))
               else resolve(output.toString('utf8'))
             })
           })
         }
+        // Discard console output. Only bounded counters, a category and a source location survive.
+        function parseFailure(text,cwd){
+          const normalized=text.replaceAll(cwd+'/','')
+          const count=/^# fail (\d+)\s*$$/m.exec(normalized)?.[1]
+          const category=/SyntaxError\b/.test(text)?'syntax':/ERR_ASSERTION|AssertionError/.test(text)?'assertion':
+            /MODULE_NOT_FOUND/.test(text)?'module':/TypeError|error TS\d+/.test(text)?'types':count?'tests':null
+          const loc=/(?:^|[\s(])(?:file:\/\/)?((?:src|lib|app|tests?)\/[\w./-]+):([1-9]\d{0,6})(?:[:)\s]|$$)/m.exec(normalized)
+          return diagnosis({category,failed:Number(count??1),...(loc?{path:loc[1],line:Number(loc[2])}:{})})
+        }
         export function execute(job,{root,allowed,signal,apiKey,pack,owner,run=command,profile='npm'}){
           if(!project(allowed)||job.repo!==allowed||!Number.isSafeInteger(job.issue)||job.issue<1||
             !/^[a-f0-9]{40}$$/.test(job.base)||typeof job.text!=='string'||!job.text.trim()||job.text.length>24000||!apiKey)throw Error('job')
+          if(sensitive(job.text,[apiKey])||job.previous!==undefined&&(!job.cycle||sensitive(job.previous,[apiKey])||Buffer.byteLength(job.previous)>262144))throw Error('input')
           return isolated(root,async(cwd,home)=>{
             const env={PATH:'/usr/local/bin:/usr/bin:/bin',HOME:home,TMPDIR:home,GIT_TERMINAL_PROMPT:'0',CI:'1'}
             const opts={cwd,env,owner,signal}
@@ -99,32 +299,63 @@ services:
             await run('git',['index-pack','--stdin'],{...opts,input:pack})
             fs.writeFileSync(cwd+'/.git/shallow',job.base+'\n',{flag:'wx',mode:0o644})
             await git('checkout','--detach',job.base)
+            const diff=()=>run('git',['diff','--cached','--binary','--no-ext-diff'],{...opts,limit:262144})
+            async function checkPaths(){
+              const changes=await run('git',['diff','--cached','--raw','--no-abbrev','--no-renames','-z'],{...opts,limit:65536})
+              const parts=changes.split('\0');parts.pop()
+              if(!parts.length||parts.length>40||parts.length%2)throw Error('scope')
+              for(let i=0;i<parts.length;i+=2){
+                const modes=/^:(000000|100644) (100644|000000) [a-f0-9]{40} [a-f0-9]{40} ([AMD])$$/.exec(parts[i])
+                if(!modes||!source(parts[i+1]))throw Error('scope')
+              }
+            }
+            if(job.previous){
+              await run('git',['apply','--index','--whitespace=nowarn','-'],{...opts,input:job.previous})
+              await checkPaths()
+              if(await diff()!==job.previous)throw Error('base')
+            }
             if(profile==='npm'&&fs.existsSync(cwd+'/package-lock.json')){
               await run('npm',['ci','--ignore-scripts','--no-audit','--no-fund'],opts)
             }
-            await run('codex',['exec','--ephemeral','--sandbox','workspace-write','-'],{
-              ...opts,input:job.text,env:{...env,CODEX_API_KEY:apiKey}})
+            let localKey
+            await withModel({apiKey,signal},({args,env:local,signal:modelSignal})=>{
+              localKey=local.HAPPY_BROKER_TOKEN
+              return run('codex',['exec','--ephemeral','--sandbox','workspace-write',...args,'-'],{
+                ...opts,signal:modelSignal,input:job.text,env:{...env,...local}})
+            })
             // Stage exactly what will be handed off. A test that mutates tracked files invalidates the result.
             await git('add','--all','--','.',':(exclude)node_modules',':(exclude)**/node_modules/**')
-            const patch=await run('git',['diff','--cached','--binary','--no-ext-diff'],{...opts,limit:262144})
-            if(!patch.trim())throw Error('empty')
-            if(profile==='npm')await run('npm',['test','--offline'],opts)
-            else if(profile==='node')await run('node',['--test'],opts)
-            else if(profile==='script')await run('bash',['tests/issue.sh'],opts)
-            else throw Error('profile')
+            const patch=await diff()
+            if(!patch.trim()||sensitive(patch,[apiKey,localKey])||/^GIT binary patch$$/m.test(patch))throw Error('patch')
+            if(job.cycle)await checkPaths()
+            let diagnostic
+            try{
+              const test={...opts,diagnose:true}
+              if(profile==='npm')await run('npm',['test','--offline'],test)
+              else if(profile==='node')await run('node',['--test'],test)
+              else if(profile==='script')await run('bash',['tests/issue.sh'],test)
+              else throw Error('profile')
+            }catch(error){
+              diagnostic=diagnosis(error.diagnostic)
+              if(!job.cycle||!diagnostic||signal.aborted||sensitive(JSON.stringify(diagnostic),[apiKey,localKey]))throw Error('tests')
+            }
             await git('diff','--exit-code')
-            const after=await run('git',['diff','--cached','--binary','--no-ext-diff'],{...opts,limit:262144})
-            if(patch!==after)throw Error('modified')
+            if(patch!==await diff())throw Error('modified')
+            if(diagnostic)return {patch,base:job.base,tested:false,diagnostic}
             return {patch,base:job.base,tested:true}
           },owner)
         }
         HAPPY_FILE
-        cat >/opt/server.mjs <<'HAPPY_FILE'
+        cat >/opt/worker/server.mjs <<'HAPPY_FILE'
         import {execute,reap,project} from './jobs.mjs'
         import http from 'node:http'
         import fs from 'node:fs'
         const socket='/control/jobs.sock',root='/scratch',owner={uid:10001,gid:10001}
         const profile=process.env.JOB_TEST||'npm'
+        // Compose bind mounts can ignore a requested secret mode. Fail closed before any child starts.
+        const secret=fs.lstatSync('/run/secrets/codex-key')
+        if(!secret.isFile()||secret.uid!==0||(secret.mode&0o077)!==0)throw Error('Modellzugang nur für den Supervisor lesbar einrichten')
+        process.setgroups([])
         const allowed=process.env.JOB_PROJECT,apiKey=fs.readFileSync('/run/secrets/codex-key','utf8').trim()
         if(!project(allowed)||!apiKey||!['npm','node','script'].includes(profile))throw Error('Worker-Konfiguration fehlt')
         reap(root)
@@ -141,7 +372,7 @@ services:
             const chunks=[];let size=0
             for await(const chunk of req){size+=chunk.length;if(size>25*1024*1024)throw Error();chunks.push(chunk)}
             const all=Buffer.concat(chunks),pos=all.indexOf(10)
-            if(pos<1||pos>131072)throw Error()
+            if(pos<1||pos>1800000)throw Error()
             const raw=all.subarray(0,pos).toString(),pack=all.subarray(pos+1)
             const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(1200000)])
             const result=await execute(JSON.parse(raw),{root,allowed,signal,apiKey,pack,owner,profile})
@@ -152,7 +383,7 @@ services:
         server.listen(socket,()=>{fs.chownSync(socket,1000,1000);fs.chmodSync(socket,0o600)})
         process.on('SIGTERM',()=>{active?.abort();server.close()})
         HAPPY_FILE
-        exec node /opt/server.mjs
+        exec node /opt/worker/server.mjs
 networks:
   jobs: {}
 volumes:

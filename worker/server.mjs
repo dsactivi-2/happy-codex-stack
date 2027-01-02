@@ -3,6 +3,10 @@ import http from 'node:http'
 import fs from 'node:fs'
 const socket='/control/jobs.sock',root='/scratch',owner={uid:10001,gid:10001}
 const profile=process.env.JOB_TEST||'npm'
+// Compose bind mounts can ignore a requested secret mode. Fail closed before any child starts.
+const secret=fs.lstatSync('/run/secrets/codex-key')
+if(!secret.isFile()||secret.uid!==0||(secret.mode&0o077)!==0)throw Error('Modellzugang nur für den Supervisor lesbar einrichten')
+process.setgroups([])
 const allowed=process.env.JOB_PROJECT,apiKey=fs.readFileSync('/run/secrets/codex-key','utf8').trim()
 if(!project(allowed)||!apiKey||!['npm','node','script'].includes(profile))throw Error('Worker-Konfiguration fehlt')
 reap(root)
@@ -19,7 +23,7 @@ const server=http.createServer(async(req,res)=>{
     const chunks=[];let size=0
     for await(const chunk of req){size+=chunk.length;if(size>25*1024*1024)throw Error();chunks.push(chunk)}
     const all=Buffer.concat(chunks),pos=all.indexOf(10)
-    if(pos<1||pos>131072)throw Error()
+    if(pos<1||pos>1800000)throw Error()
     const raw=all.subarray(0,pos).toString(),pack=all.subarray(pos+1)
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(1200000)])
     const result=await execute(JSON.parse(raw),{root,allowed,signal,apiKey,pack,owner,profile})

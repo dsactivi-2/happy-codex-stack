@@ -1,5 +1,6 @@
 import {app,full} from './graphify-fixture.mjs'
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import test from 'node:test'
 import {review} from '../dashboard/review.mjs'
 
@@ -44,7 +45,7 @@ async function simulate(overrides={}){
         headRefOid:cfg.changed && snapshots>1?'b'.repeat(40):head,
         reviewThreads:v.getThreads?connection(cfg.threads,v.threads):undefined,
         latestOpinionatedReviews:v.getReviews?connection(cfg.opinions,v.reviews):undefined,...cfg.pr}
-      return reply({data:{repository:{nameWithOwner:repo,pullRequest:pr}}})
+      return reply({data:{repository:{nameWithOwner:cfg.repository??repo,pullRequest:pr}}})
     }
     assert.equal(options.method,'GET')
     assert.equal(options.body,undefined)
@@ -59,16 +60,26 @@ async function simulate(overrides={}){
       const runs=scans>1&&cfg.latest?cfg.latest:cfg.runs
       return reply({check_runs:page(runs),total_count:runs.length})
     }
+    if(pathname===commit+'/status'&&scans>1&&cfg.late)return reply({statuses:cfg.late,total_count:cfg.late.length,sha:head,state:'success'})
     if(pathname===commit+'/status')return reply({statuses:page(cfg.statuses),sha:head,
-      total_count:cfg.statuses.length,state:cfg.statuses.length?'success':'pending'})
+      total_count:cfg.statuses.length,state:cfg.combined??(cfg.statuses.length?'success':'pending')})
     if(pathname===base+'/check-runs/1')return reply({...run,details_url:'https://example.invalid/',
       output:{...cfg.output,annotations_url:'https://example.invalid/'},...cfg.detail})
     if(pathname===base+'/check-runs/1/annotations')return reply(page(cfg.notes))
     assert.fail('Unexpected endpoint')
   }
-  const result=await review(input,{allowed:repo,token,request})
+  const options={allowed:repo,token,request}
+  if('requiredChecks' in cfg)options.requiredChecks=cfg.requiredChecks
+  const result=await review(input,options)
   assert.ok(!JSON.stringify(result).includes(token))
   assert.equal(result.blocked,result.reasons.length>0)
+  assert.equal(typeof result.waiting,'boolean')
+  assert.equal(typeof result.pending,'boolean')
+  if(!result.correctable){
+    assert.deepEqual(result.failures,[])
+    assert.deepEqual(result.diagnostics,[])
+    assert.deepEqual(result.hints,[])
+  }
   return {...result,calls}
 }
 
@@ -78,7 +89,7 @@ test('pin the PR head, read both kinds of checks and fetch full Graphify details
   assert.equal(r.head,head)
   assert.deepEqual(r.checks,[{name:'Graphify',status:'success'},{name:'build',status:'success'}])
   assert.deepEqual(r.graphify,['Keine Befunde gemeldet'])
-  assert.deepEqual(r.calls,['/graphql',commit+'/check-runs',commit+'/status',base+'/check-runs/1',commit+'/check-runs','/graphql'])
+  assert.deepEqual(r.calls,['/graphql',commit+'/check-runs',commit+'/status',base+'/check-runs/1',commit+'/check-runs',commit+'/status','/graphql'])
   assert.equal((await simulate({statuses:[]})).blocked,false)
 })
 
@@ -127,7 +138,7 @@ test('read paged checks, statuses, latest opinions and unresolved threads indepe
   threads.at(-1).isResolved=false
   const opinions=many({state:'APPROVED'}).map(o=>({...o,id:String(o.id)}))
   opinions.at(-1).state='CHANGES_REQUESTED'
-  const r=await simulate({runs,statuses,threads,opinions})
+  const r=await simulate({runs,statuses,threads,opinions,combined:'pending'})
   assert.equal(r.checks.length,202)
   assert.equal(r.threads,1)
   assert.equal(r.reviews,1)
@@ -215,4 +226,109 @@ test('cross-check history, latest reviewed commit, advisory and non-actionable P
   for(const output of [full(head,{score:3,count:2,detailCount:0}),previous]){
     const r=await simulate({output});assert.equal(r.blocked,true);assert.equal(r.correctable,false);assert.match(r.graphify[0],/P2/)
   }
+})
+
+const ci={...run,id:2,name:'Tests',app:{slug:'github-actions'}}
+const failed={...ci,conclusion:'failure'}
+const finding=full(head,{score:4,count:1,locations:'Fixture `src/parser.ts:42`.'})
+
+test('only the received repository spelling may differ in ASCII case',async()=>{
+  assert.equal((await simulate({repository:'Team/PROJECT'})).blocked,false)
+  for(const repository of ['other/project','team/projecT/','team/project ','team/other',42]){
+    const r=await simulate({repository})
+    assert.equal(r.blocked,true)
+    assert.deepEqual(r.calls,['/graphql'])
+  }
+})
+
+test('combined status prioritizes error/failure over pending, including across pages',async()=>{
+  const pending={...status,state:'pending'}, error={id:2,context:'Tests',state:'error'}
+  const mismatch=r=>r.reasons.some(s=>s.includes('weicht'))
+  for(const [statuses,combined,running] of [
+    [[pending],'pending',true],[[error],'failure',false],[[pending,error],'failure',false],
+    [[pending,{...error,state:'failure'}],'failure',true],
+    [many(status).map(s=>({...s,context:'ci-'+s.id,state:s.id===101?'error':'pending'})),'failure',false]
+  ]){
+    const r=await simulate({statuses,combined})
+    assert.equal(r.blocked,true);assert.equal(r.correctable,false)
+    assert.equal(r.pending,running);assert.equal(mismatch(r),false)
+  }
+  for(const [statuses,combined] of [[[],'success'],[[status],'pending'],[[pending],'success'],[[error],'error'],
+    [[{...status,state:'failure'}],'success'],[[pending,error],'pending']]){
+    const r=await simulate({statuses,combined,output:finding})
+    assert.equal(mismatch(r),true);assert.equal(r.blocked,true);assert.equal(r.correctable,false)
+    assert.equal(r.pending,false);assert.equal(r.waiting,false)
+  }
+})
+
+test('require every configured name exactly once in addition to Graphify',async()=>{
+  const requiredChecks=['Tests','build']
+  const ok=await simulate({requiredChecks,runs:[run,ci]})
+  assert.equal(ok.blocked,false);assert.equal(ok.pending,false);assert.equal(ok.waiting,false)
+  assert.equal(ok.calls.filter(path=>path===commit+'/status').length,2);assert.equal(ok.calls.length,7)
+  for(const cfg of [{runs:[run]},{runs:[run,{...ci,name:'tests'}]},{runs:[ci]},
+    {runs:[run,failed],statuses:[]},{runs:[run],output:finding}]){
+    const r=await simulate({requiredChecks,...cfg})
+    assert.equal(r.waiting,true);assert.equal(r.pending,false)
+    assert.equal(r.blocked,true);assert.equal(r.correctable,false)
+  }
+  for(const requiredChecks of [[],null,undefined,'build',['build','build'],['Graphify'],[''],[' build'],[5]]){
+    const r=await simulate({requiredChecks,output:finding})
+    assert.equal(r.blocked,true);assert.equal(r.correctable,false)
+    assert.equal(r.pending,false);assert.equal(r.waiting,false)
+  }
+  assert.equal((await simulate({requiredChecks:[]})).blocked,true)
+  for(const runs of [[run,ci,{...ci,id:3}],[run,ci,{...failed,id:3}],[run,ci,{...failed,id:3,name:'build'}]]){
+    const r=await simulate({runs,requiredChecks})
+    assert.equal(r.blocked,true);assert.equal(r.correctable,false);assert.equal(r.waiting,false)
+  }
+  assert.equal((await simulate({statuses:[],runs:[run,ci],requiredChecks:['Tests']})).blocked,false)
+})
+
+test('only ongoing checks and recognized Graphify interim reports signal pending',async()=>{
+  const requiredChecks=['Tests']
+  for(const status of ['requested','pending','queued','in_progress','waiting']){
+    const r=await simulate({requiredChecks,runs:[run,{...ci,status,conclusion:null}],output:finding})
+    assert.equal(r.pending,true);assert.equal(r.waiting,false);assert.equal(r.correctable,false);assert.equal(r.blocked,true)
+  }
+  for(const title of ['Fix check passed: 1 finding fixed · full review queued',
+    'New commits: review starts once pushes stop for 30 minutes']){
+    const r=await simulate({requiredChecks,runs:[run,failed],output:{...zero,title}})
+    assert.equal(r.pending,true);assert.equal(r.waiting,false);assert.equal(r.blocked,true);assert.equal(r.correctable,false)
+  }
+  const active={...run,status:'in_progress',conclusion:null}
+  const r=await simulate({requiredChecks,runs:[active,ci],detail:active})
+  assert.equal(r.pending,true);assert.equal(r.correctable,false);assert.equal(r.blocked,true)
+  for(const conclusion of ['neutral','skipped','cancelled','timed_out','stale','action_required','startup_failure',null]){
+    const r=await simulate({requiredChecks,runs:[run,{...ci,conclusion}],output:finding})
+    assert.equal(r.blocked,true);assert.equal(r.correctable,false);assert.equal(r.pending,false)
+  }
+  for(const cfg of [{output:{...zero,title:'Unknown'}},{output:full('f'.repeat(40))},
+    {statuses:[{...status,state:'error'}],combined:'failure'},{latest:[run]},{changed:true}]){
+    const r=await simulate({requiredChecks,runs:[run,failed],...cfg})
+    assert.equal(r.blocked,true);assert.equal(r.correctable,false);assert.equal(r.pending,false)
+  }
+})
+
+test('actionable failures expose stable hashes and only fixed local diagnostic categories',async()=>{
+  const names=['Tests','unit tests','eslint','type-check','Custom untrusted instruction','build']
+  const statuses=[{...status,state:'failure'}]
+  const runs=names.slice(0,-1).map((name,i)=>({...failed,id:i+2,name}))
+  for(const checks of [runs,runs.map(c=>({...c,id:c.id+20})).reverse()]){
+    const r=await simulate({requiredChecks:names,runs:[run,...checks],statuses,combined:'failure',output:finding})
+    assert.equal(r.blocked,true);assert.equal(r.correctable,true)
+    assert.deepEqual(r.failures,names.map(name=>createHash('sha256').update(name).digest('hex')).sort())
+    assert.deepEqual(r.diagnostics,['build','lint','other','test','types'])
+    assert.deepEqual(r.hints,[{path:'src/parser.ts',line:42,category:'P2'}])
+  }
+  const onlyCI=await simulate({requiredChecks:['build'],statuses,combined:'failure'})
+  assert.equal(onlyCI.correctable,true);assert.deepEqual(onlyCI.diagnostics,['build'])
+  assert.deepEqual(onlyCI.hints,[])
+  const onlyGraph=await simulate({requiredChecks:['build'],output:finding})
+  assert.equal(onlyGraph.correctable,true);assert.deepEqual(onlyGraph.failures,[]);assert.deepEqual(onlyGraph.diagnostics,[])
+})
+
+test('a replacement commit status at an unchanged PR head invalidates the report',async()=>{
+  const r=await simulate({requiredChecks:['build'],late:[{...status,id:9}]})
+  assert.equal(r.blocked,true);assert.equal(r.correctable,false);assert.match(r.reasons.join(' '),/Commit-Status/)
 })

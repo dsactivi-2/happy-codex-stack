@@ -356,7 +356,7 @@ setInterval(()=>{
 let snapshot,measuring=false,received=0,prReport
 const ops=(op,body={})=>api('operations',{op,repo:$('#projectName').value.trim(),...body})
 const reasons={paused:'Projektprüfung oder Pause',busy:'Lokaler Auftrag läuft',disk:'Plattenreserve',ram:'RAM-Reserve',cpu:'CPU-Last',worker:'Worker fehlt oder ist belegt',ready:'Kapazität vorhanden',unknown:'Messung fehlt',idle:'Leerlauf','cloud-limit':'Boat-Freigabe oder Limit prüfen'}
-const stages={waiting:'Wartet',running:'In Arbeit',dispatching:'Übergabe',cloud:'An Boat übergeben · dort prüfen',tested:'Tests bestanden',failed:'Fehlgeschlagen',cancelled:'Abgebrochen',expired:'Abgelaufen',revoked:'Freigabe entzogen',uncertain:'Ausführung unklar · manuell prüfen'}
+const stages={red:'Lokaler Test fehlgeschlagen',waiting:'Wartet',running:'In Arbeit',dispatching:'Übergabe',cloud:'An Boat übergeben · dort prüfen',tested:'Tests bestanden',failed:'Fehlgeschlagen',cancelled:'Abgebrochen',expired:'Abgelaufen',revoked:'Freigabe entzogen',uncertain:'Ausführung unklar · manuell prüfen'}
 function clearOperations(){
   snapshot=prReport=null;received=0
   $('#schedule').reset();$('#inspectPr').reset()
@@ -373,13 +373,14 @@ function freshness(){
     $('#signals').replaceChildren(el('small','Verbindungsstatus unbekannt'))
     $('#capacity').textContent=$('#load').textContent=''
   }
+  $('#cycleDetails').hidden=!live
   const c=snapshot?.cycle,stopped=c?.status==='stopped'
   $('#scheduleButton').disabled=!live||!snapshot?.project||!stopped
   $('#startCycle').disabled=!live||!c?.available||!stopped
   $('#resumeCycle').disabled=!live||c?.status!=='paused'
   $('#pauseCycle').disabled=c?.status!=='active'
-  $('#stopCycle').disabled=!c||stopped
-  $('#permitPublish').disabled=!c?.writable||c?.status==='active'
+  $('#stopCycle').disabled=!c||stopped||c.status==='locked'
+  $('#permitPublish').disabled=!c?.writable||!c?.configured||c?.status==='active'
   $('#prune').disabled=!stopped
 }
 async function measure(){
@@ -457,31 +458,59 @@ submit('inspectPr',async()=>{
 })
 
 function showCycle(c){
-  const state=$('#cycleState')
-  state.textContent=({active:'Aktiv',paused:'Pausiert',stopped:'Aus'})[c.status]
+  const state=$('#cycleState'),repo=snapshot.project
+  state.textContent=({active:'Aktiv',paused:'Pausiert',stopped:'Aus',locked:'Geschützt'})[c.status]
   state.className=c.status==='active'?'':'off'
   const timer=c.scanned?' · Scan '+new Date(c.scanned).toLocaleString('de-DE'):''
-  $('#cycleNotice').textContent=(!c.available?'Freigegebenes Projekt mit numerischer GitHub-ID erforderlich':c.notice||'Bereit für die ausdrückliche Freigabe')+timer+
-    (c.writable?'':' · Kein Schreibzugang. Patches verbleiben im Leitstand.')
-  const stagesExtra={queued:'Eingeplant',patch:'Patch wartet auf Übergabe',publishing:'Übernahme läuft',review:'PR-Prüfung läuft oder gesperrt',
-    manual:'Manuelle Merge-Entscheidung',attention:'Manuell prüfen',limit:'Korrekturlimit erreicht',obsolete:'Auswahl geändert'}
-  const details=$('#cycleDetails'),skips=Object.entries(c.skipped||{}).map(([label,n])=>`${label} ${n}`)
-  details.replaceChildren(el('small',[`${c.eligible||0} geeignet`,...skips].join(' · ')))
-  for(const item of c.items||[]){
-    const row=el('p',`#${item.number} · ${stagesExtra[item.stage]||stages[item.stage]||'Prüfen'} · Korrekturen ${item.attempt}/2 `)
-    if(item.pr){
-      const a=el('a',`PR #${item.pr} ↗`)
-      a.href=`https://github.com/${snapshot.project}/pull/${item.pr}`;a.target='_blank';a.rel='noreferrer';row.append(a)
+  const access=!c.configured?' · CI-Pflichtchecks fehlen. Nur lokale Patches möglich.':!c.writable?' · Kein Schreibzugang. Patches verbleiben im Leitstand.':''
+  $('#cycleNotice').textContent=c.status==='locked'?c.notice:(!c.available?'Freigegebenes Projekt mit numerischer GitHub-ID erforderlich':c.notice||'Bereit für die ausdrückliche Freigabe')+timer+access
+  const details=$('#cycleDetails')
+  const link=(where,label)=>Object.assign(el('a',label+' ↗'),{href:`https://github.com/${repo}/${where}`,target:'_blank',rel:'noopener noreferrer'})
+  const steps={queued:'Eingeplant',patch:'Getesteter Patch',publishing:'Übernahme läuft',review:'PR-Prüfung',red:'Test fehlgeschlagen',
+    manual:'Manuelle Merge-Entscheidung',attention:'Manuell prüfen',limit:'Korrekturlimit erreicht',obsolete:'Auswahl geändert',hold:'Entscheidung nötig'}
+  const states={completed:'erledigt',open:'offen',cycle:'Zyklus',failed:'ohne Erfolg geschlossen',missing:'fehlt',unknown:'unklar'}
+  const nodes=[]
+  if(c.deadline&&c.status!=='stopped')nodes.push(el('small',`Projektbudget · ${c.used}/${c.budget.calls} Aufträge · bis ${new Date(c.deadline).toLocaleString('de-DE')}`))
+  const byIssue=new Map((c.items||[]).map(item=>[item.number,item]))
+  const rows=c.triage||[]
+  for(const [group,title] of [['ready','Startbereit nach Priorität'],['tracked','Aufträge'],['waiting','Wartet auf Vorgänger'],['manual','Nur manuell entsperrbar'],['blocked','Gesperrt']]){
+    const section=rows.filter(row=>row.group===group)
+    if(group==='tracked')for(const item of byIssue.values())if(!rows.some(r=>r.number===item.number))section.push({number:item.number})
+    if(!section.length)continue
+    nodes.push(el('h3',`${title} · ${section.length}`))
+    for(const row of section){
+      const item=byIssue.get(row.number),line=el('div','','issueLine')
+      if(row.rank)line.append(el('strong',`${row.rank}.`))
+      if(row.priority!=null)line.append(el('small','P'+row.priority))
+      line.append(link('issues/'+row.number,'#'+row.number))
+      if(row.reason&&!(item?.pr&&row.reason==='Offener PR'))line.append(el('span',row.reason))
+      for(const dep of row.dependencies||[])line.append(link('issues/'+dep.number,`Vorgänger #${dep.number} · ${states[dep.state]||'unklar'}`))
+      if(row.manualUnlock)line.append(el('strong','Alle Vorgänger erledigt · Sperre in GitHub prüfen'))
+      if(item){
+        const stage=item.stage==='queued'&&item.jobState?item.jobState:item.stage
+        line.append(el('strong',steps[stage]||stages[stage]||'Prüfen'),el('small',`${item.attempt} Korrekturen · ${item.rounds||0}/${c.budget.perIssue} Versuche seit Freigabe`))
+        if(item.pr)line.append(link('pull/'+item.pr,`PR #${item.pr}`),link('pull/'+item.pr+'/checks','Checks'))
+        if(item.stage==='queued'&&item.step)line.append(el('span',item.step))
+        if(item.detail)line.append(el('small','Letzte Diagnose · '+item.detail))
+        if(item.reason)line.append(el('span',item.reason))
+        if(item.stage==='hold'&&c.status==='active')line.append(operation('Erneut prüfen',async()=>{
+          if(!current()||snapshot.project!==repo)throw Error('Messung und Projekt prüfen')
+          if(!confirm(`${repo} #${item.number} nach deiner Entscheidung erneut prüfen und bis zu ${c.budget.perIssue} weitere Versuche innerhalb des Projektbudgets zulassen? Modellkosten möglich.`))return
+          await ops('retry',{repo,issue:item.number,confirm:true});await measure()
+        }))
+      }
+      nodes.push(line)
     }
-    details.append(row)
   }
+  if(!nodes.length&&c.scanned)nodes.push(el('small','Noch keine lokale Liste für diesen Scan verfügbar.'))
+  details.replaceChildren(...nodes)
 }
 for(const op of ['start','pause','resume','stop'])$('#'+op+'Cycle').onclick=async()=>{
   const begin=op==='start'||op==='resume',repo=begin?$('#projectName').value.trim():snapshot?.project
   if(!repo||repo!==snapshot?.project||begin&&!current())return report(Error('Exakten Projektnamen und Messung prüfen.'))
-  const publish=begin&&snapshot.cycle.writable&&$('#permitPublish').checked
-  if(!confirm(begin?`${repo} · Alle geeigneten offenen und neuen Issues bis zum Stopp bearbeiten? Modellkosten möglich. `+
-    (publish?'Eigene Branches und PRs erstellen, bis zu zwei Korrekturen veröffentlichen. Kein Merge.':'Nur getestete Patches ablegen.'):
+  const publish=begin&&snapshot.cycle.writable&&snapshot.cycle.configured&&$('#permitPublish').checked
+  if(!confirm(begin?`${repo} · Alle geeigneten offenen und neuen Issues bis zum Stopp bearbeiten? Maximal 24 lokale Aufträge in vier Stunden und acht pro Issue ohne erneute Entscheidung. Modellkosten möglich. `+
+    (publish?'Eigene Branches und PRs erstellen, bei Fortschritt getestete Korrekturen veröffentlichen. Kein Merge.':'Nur getestete Patches ablegen.'):
     `${repo} · ${op==='stop'?'Projektlauf beenden und wartende Laufaufträge abbrechen':'Pausieren, aktive Arbeit abbrechen und wartende Einträge behalten'}? Bereits veröffentlichte Änderungen bleiben bestehen.`))return
   try{
     const c=await ops(op,{repo,confirm:true,publish})

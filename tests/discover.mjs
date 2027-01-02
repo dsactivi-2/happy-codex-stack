@@ -28,7 +28,11 @@ async function run(rows,opts={}){
       return items.slice((page-1)*100,page*100)
     }
     if(path==='/collaborators/maintainer/permission')return {user:{login:'maintainer'},role_name:opts.role}
-    if(/^\/issues\/\d+$/.test(path))return opts.details?.[path.slice(8)]
+    if(/^\/issues\/\d+$/.test(path)){
+      const id=path.slice(8)
+      if(opts.errors?.[id])throw Object.assign(Error('private response'),{status:opts.errors[id]})
+      return opts.details?.[id]
+    }
     bad.push(path)
     throw Error('unexpected endpoint')
   }
@@ -37,12 +41,12 @@ async function run(rows,opts={}){
     if(query.startsWith('query Approval')){
       const row=rows.find(i=>i.number===number)
       const event={label:{name:'happy:approved'},actor:{login:opts.actor||'maintainer'},createdAt:updated_at}
-      return {repository:{nameWithOwner:repo,issue:{number,state:'OPEN',updatedAt:updated_at,
+      return {repository:{nameWithOwner:opts.apiRepo||repo,issue:{number,state:'OPEN',updatedAt:updated_at,
         title:row.title,body:row.body||'',lastEditedAt:opts.edited??null,timelineItems:{nodes:[event]}}}}
     }
     if(!query.includes('closingIssuesReferences'))bad.push(query)
     const items=opts.links||[],offset=Number(after),end=offset+100
-    return {repository:{nameWithOwner:repo,pullRequest:{number,state:'OPEN',headRefOid:opts.sha||head,
+    return {repository:{nameWithOwner:opts.apiRepo||repo,pullRequest:{number,state:'OPEN',headRefOid:opts.sha||head,
       closingIssuesReferences:{nodes:items.slice(offset,end),totalCount:opts.total??items.length,
         pageInfo:{hasNextPage:items.length>end,endCursor:String(end)}}}}}
   }
@@ -60,7 +64,7 @@ test('all open issues, stable priority order and REST pagination',async()=>{
   assert.equal(issues.length,101)
   assert.deepEqual(issues.slice(0,4).map(i=>i.number),[100,101,1,2])
   assert.equal(issues.at(-1).number,99)
-  assert.ok(issues.every(i=>i.reason===''&&!i.prOnly))
+  assert.ok(issues.every(i=>i.reason===''&&!i.prOnly&&!i.manualUnlock&&i.dependencies.length===0))
   assert.ok(calls.some(p=>p.startsWith('/issues?')&&p.endsWith('page=2')))
 })
 
@@ -100,8 +104,116 @@ test('native dependencies include page two and fail closed on partial or unavail
   const {issues,calls}=await run([issue(1),issue(2),issue(3,{issue_dependencies_summary:{blocked_by:0,total_blocked_by:1}})],
     {blockers:{1:blockers,2:[closed(20)]}})
   assert.deepEqual(issues.map(i=>!i.reason),[false,true,false])
+  assert.equal(issues[0].dependencies.length,101)
+  assert.deepEqual(issues[0].dependencies[0],{number:99,state:'open'})
   assert.ok(calls.includes('/issues/1/dependencies/blocked_by?per_page=100&page=2'))
   assert.ok((await run([issue(1)],{unavailable:true})).issues[0].reason)
+})
+
+test('merge native and textual predecessors, rescan after success and keep explicit blocks',async()=>{
+  const tasks=[issue(1,{body:'Depends on #31, #30\nHängt von #31 ab'}),
+    issue(2,{body:'Vorgänger: #31',labels:labels('status: blocked')}),
+    issue(3,{labels:labels('blockiert')}),issue(4,{body:'Blocked by #30'})]
+  function scan(done){
+    const predecessor=done?closed(30):issue(30)
+    const rows=tasks.map(row=>({...row,issue_dependencies_summary:{blocked_by:done?0:1,total_blocked_by:1}}))
+    const blockers=Object.fromEntries(rows.map(row=>[row.number,[predecessor]]))
+    return run(rows,{blockers,details:{31:closed(31)}})
+  }
+  const first=await scan(false)
+  assert.ok(first.issues.every(i=>i.reason&&!i.manualUnlock&&!i.prOnly))
+  assert.deepEqual(first.issues[0].dependencies,[{number:30,state:'open'},{number:31,state:'completed'}])
+  assert.ok(first.calls.includes('/issues/1/dependencies/blocked_by?per_page=100&page=1'))
+  const second=await scan(true)
+  assert.deepEqual(second.issues.map(i=>[i.number,!i.reason,i.manualUnlock]),
+    [[1,true,false],[2,false,true],[3,false,true],[4,true,false]])
+  assert.deepEqual(second.issues[0].dependencies,[{number:30,state:'completed'},{number:31,state:'completed'}])
+  assert.equal(second.calls.filter(p=>p==='/issues/31').length,1)
+  assert.ok(second.issues.filter(i=>i.manualUnlock).every(i=>/manuell/.test(i.reason)&&!i.prOnly))
+  assert.deepEqual(tasks[1].labels,labels('status: blocked'))
+})
+
+test('manual review needs success, permission, a clear block and no other exclusion',async()=>{
+  const cases=[{body:null},{locked:true},{active_lock_reason:'resolved'},{assignee:{}},{assignees:[{}]},
+    {author_association:'NONE'},{title:'WIP'},{title:'Entscheidung offen'},{title:'On hold'},
+    {labels:labels('blocked','p0','p1')},{labels:labels('blocked','manual only')},
+    {labels:labels('blocked','gesperrt')},{labels:labels('blocked','do not start')},
+    {body:'Depends on #51\nDepends on other/project#7'},{body:'Depends on #51\nErst wenn genehmigt'},
+    {body:'Depends on #51\nBlocked by #99 or #88'}, {title:'Explizit gesperrt'},
+    {issue_dependencies_summary:{blocked_by:0,total_blocked_by:1}},{}]
+  const rows=cases.map((f,i)=>issue(i+1,{labels:labels('blocked'),body:'Depends on #51',...f}))
+  const {issues,calls}=await run(rows,{details:{51:closed(51)},prs:[pr(101,`issue-${rows.length}`)]})
+  for(const item of issues)assert.ok(item.reason&&!item.manualUnlock&&!item.prOnly,`#${item.number}`)
+  assert.deepEqual(issues.find(i=>i.number===2).dependencies,[{number:51,state:'completed'}])
+  assert.deepEqual(calls.filter(p=>/^\/issues\/\d+$/.test(p)),['/issues/51'])
+})
+
+test('closed is not proof of completion, and missing, inaccessible and foreign data stay distinct',async()=>{
+  const details={20:{...closed(20),state_reason:'not_planned'},21:{...closed(21),state_reason:'duplicate'},
+    22:{...closed(22),state_reason:null},23:{...closed(23),state_reason:undefined},
+    24:{...closed(24),pull_request:{}},25:{...closed(25),repository_url:repository_url+'-else'},26:closed(99)}
+  const errors={27:404,28:403,29:500}
+  const states=['failed','failed','unknown','unknown','unknown','unknown','unknown','missing','unknown','unknown','missing']
+  const rows=states.map((state,i)=>issue(i+1,{labels:labels('blocked'),body:`Depends on #${20+i}`}))
+  const {issues}=await run(rows,{details,errors})
+  for(const [i,item] of issues.entries()){
+    assert.deepEqual(item.dependencies,[{number:20+i,state:states[i]}])
+    assert.ok(item.reason&&!item.manualUnlock&&!item.prOnly)
+    assert.doesNotMatch(item.reason,/private response/)
+  }
+  assert.match(issues[0].reason,/ohne Erfolg/)
+  assert.match(issues[7].reason,/nicht gefunden/)
+})
+
+test('mixed cycles include self-links and exclude edges leading into or out of the cycle',async()=>{
+  const rows=[issue(1,{body:'Depends on #2, #5'}),issue(2),issue(3,{body:'Blockiert durch #1'}),
+    issue(4,{body:'Depends on #3'}),issue(5),issue(6,{body:'Depends on #6'}),issue(7,{body:'Depends on #1',locked:true})]
+  const {issues}=await run(rows,{blockers:{2:[issue(3)]}})
+  assert.deepEqual(issues.map(i=>i.dependencies.map(d=>d.state)),
+    [['cycle','open'],['cycle'],['cycle'],['open'],[],['cycle'],['open']])
+  assert.deepEqual(issues.filter(i=>/zyklus/.test(i.reason)).map(i=>i.number),[1,2,3,6])
+  assert.deepEqual(issues.filter(i=>!i.reason).map(i=>i.number),[5])
+  assert.ok(issues.every(i=>!i.manualUnlock))
+})
+
+test('reject stale native quantities, contrary open inventory, failed and ambiguous native closures',async()=>{
+  const rows=[issue(1,{issue_dependencies_summary:{blocked_by:1,total_blocked_by:1}}),
+    issue(2),issue(3),issue(4),issue(5),issue(6,{issue_dependencies_summary:{blocked_by:0,total_blocked_by:0}})]
+  const {issues,calls}=await run(rows,{blockers:{1:[closed(21)],2:[closed(6)],
+    3:[{...closed(23),state_reason:null}],4:[{...closed(24),state_reason:'not_planned'}],
+    5:[{...closed(25),repository_url:'https://api.github.com/repos/other/project'}]}})
+  assert.deepEqual(issues.filter(i=>!i.reason).map(i=>i.number),[6])
+  assert.deepEqual(issues.slice(1,5).map(i=>i.dependencies[0].state),['unknown','unknown','failed','unknown'])
+  assert.ok(!calls.some(p=>p.startsWith('/issues/6/')))
+})
+
+test('conflicting observations invalidate every dependent regardless of scan order',async()=>{
+  const rows=[issue(1,{body:'Depends on #20'}),issue(2),issue(3,{labels:labels('blocked')})]
+  const opts={details:{20:closed(20)},blockers:{2:[issue(20)],3:[closed(20)]}}
+  for(const order of [rows,[...rows].reverse()]){
+    const {issues}=await run(order,opts)
+    assert.ok(issues.every(i=>i.reason&&!i.manualUnlock&&i.dependencies[0].state==='unknown'))
+  }
+})
+
+test('ignore release suffixes and UUID fragments but recognize issue branches and explicit markers',async()=>{
+  const branches=['release-2024','happy/issues/17-90123456-5678-4012-8234-901234567890',
+    'feature/12-title','topic/gh-13','bugfix-ticket14','fix/issue-15-title','topic/fix16']
+  const rows=[12,13,14,15,16,17,2024,5678,4012,8234,90123456].map(n=>issue(n))
+  const {prs,issues}=await run(rows,{prs:branches.map((branch,i)=>pr(100+i,branch))})
+  assert.deepEqual(prs.map(p=>p.issues),[[],[17],[12],[13],[14],[15],[16]])
+  assert.deepEqual(issues.filter(i=>i.prOnly).map(i=>i.number),[12,13,14,15,16,17])
+})
+
+test('case-insensitive API identity never admits a different repository',async()=>{
+  const apiRepo='TEAM/Project',url=`https://api.github.com/repos/${apiRepo}`
+  const rows=[issue(1,{author_association:'NONE',labels:labels('happy:approved'),repository_url:url,body:'Depends on #20'}),issue(2)]
+  const pull=pr(30,'topic',apiRepo);pull.base.repo.full_name=apiRepo
+  const opts={role:'admin',apiRepo,details:{20:{...closed(20),repository_url:url}},prs:[pull],links:[link(2,apiRepo)]}
+  const {issues,prs}=await run(rows,opts)
+  assert.equal(issues[0].reason,'');assert.ok(issues[1].prOnly&&prs[0].sameRepo)
+  await assert.rejects(run(rows,{...opts,apiRepo:'other/project'}))
+  assert.ok((await run(rows,{...opts,prs:[],apiRepo:'other/project'})).issues[0].reason)
 })
 
 test('combine GraphQL, title, body, branch, reverse links and fork PRs without bypassing other exclusions',async()=>{

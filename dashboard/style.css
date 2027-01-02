@@ -12,4 +12,6 @@
 #cloud textarea{min-height:64px}
 @media(max-width:500px){#tabs{gap:5px}#tabs button{padding:9px;font-size:14px}#boatConfig label{flex-basis:100%}}
 #operations .box{margin-bottom:16px}#operations h2{font-size:18px;margin-top:8px}#operations .opt{display:flex;align-items:center;gap:8px;font-size:13px}#operations .opt input{width:auto}#signals{display:flex;flex-wrap:wrap;gap:10px;margin-top:15px}#signals em{padding:7px 12px}#localJobs .row{border-top:1px solid #e1e7e7;padding:12px 0;flex-wrap:wrap}#localJobs{max-height:400px;overflow:auto}#findings{overflow-wrap:anywhere}#tabs{flex-wrap:wrap}#fresh.off{color:#87521f}#operations aside{align-self:start}
-#cycleDetails{max-height:250px;overflow:auto}#cycleDetails p{padding:6px 0;margin:0}#projectCycle .actions{margin-top:12px;flex-wrap:wrap}
+#cycleDetails{max-height:min(65vh,650px);overflow:auto;overflow-wrap:anywhere}#cycleDetails p{padding:6px 0;margin:0}#projectCycle .actions{margin-top:12px;flex-wrap:wrap}
+
+#cycleDetails h3{font-size:15px;margin:20px 0 6px;color:#125047}#cycleDetails .issueLine{display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;padding:11px 0;border-top:1px solid #d7e1e2;font-size:14px}#cycleDetails .issueLine a{color:#006653;text-decoration:underline}#cycleDetails .issueLine button{padding:6px 10px;font-size:13px}

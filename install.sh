@@ -623,6 +623,7 @@ services:
         }
         HAPPY_FILE
         cat >review.mjs <<'HAPPY_FILE'
+        import {classify} from './graphify.mjs'
         // All URLs are constructed locally. Even GitHub-supplied pagination and report
         // links must never receive the bearer token.
         const query = `query Review($$owner:String!, $$name:String!, $$number:Int!,
@@ -728,19 +729,13 @@ services:
           }
         }
 
-        // Accept only complete, explicit zero reports. Unknown prose must never turn
-        // green because a keyword scanner failed to recognize a new report format.
-        const clearLine=/^(?:graphify[\s:–-]+)?(?:(?:no|0) (?:findings?|issues?|vulnerabilities|problems?|befunde)(?: found| detected)?|(?:findings?|issues?|befunde)\s*:\s*0|keine befunde)[.!]?$$/i
-        const heading=/^graphify(?: (?:report|analysis|scan|review|check))?[.:]?$$/i
-        const severe=/(?:\b(?:critical|high|block(?:er|ing|ed)?|kritisch\w*|hoch|blockier\w*|p[01]|sev[- ]?[01])\b)/iu
-
         async function report(api,base,run){
           const path=`$${base}/check-runs/$${run.id}`
           const detail=await api(path)
           for(const key of ['id','name','head_sha','status','conclusion'])ensure(detail[key]===run[key])
           const output=detail.output
-          ensure(detail.app?.slug===run.app.slug && count(output.annotations_count))
-          ensure(!detail.truncated && !output.truncated && !run.output?.truncated)
+          ensure(detail.app?.slug===run.app.slug && detail.app?.id===run.app.id && count(output.annotations_count))
+          ensure(!run.truncated && !detail.truncated && !output.truncated && !run.output?.truncated)
           const fields=['title','summary','text'].map(key=>output[key])
           ensure(fields.every(value=>value===null || typeof value==='string'))
           // A contradictory list response is also evidence of an unstable report.
@@ -749,24 +744,16 @@ services:
           }
           const annotations=output.annotations_count
             ?await pages(api,path+'/annotations',null,output.annotations_count):[]
-          let serious=false
           for(const note of annotations){
             ensure(['notice','warning','failure'].includes(note.annotation_level) && label(note.message))
             const text=[note.title,note.message,note.raw_details]
             ensure(text.every(value=>value==null || typeof value==='string'))
-            if(note.annotation_level==='failure' || text.some(s=>severe.test(s)))serious=true
           }
-          const lines=fields.filter(Boolean).flatMap(s=>s.normalize('NFKC').split(/\r?\n/))
-            .map(s=>s.trim()).filter(Boolean)
-          if(serious || severe.test(run.name) || lines.some(line=>severe.test(line)))return 'Hohe, kritische oder blockierende Meldung'
-          if(annotations.length)return `$${annotations.length} Annotation(en) zur Prüfung`
-          const explicit=fields.slice(1).some(value=>value?.split(/\r?\n/).some(line=>clearLine.test(line.trim())))
-          if(explicit && lines.every(line=>clearLine.test(line) || heading.test(line)))return null
-          return 'Befund fehlt, ist unklar oder enthält weitere Hinweise'
+          return classify(run,output,annotations)
         }
 
         export async function review(input,options){
-          const result={blocked:true,reasons:[],head:'',checks:[],graphify:[],reviews:0,threads:0}
+          const result={blocked:true,correctable:false,hints:[],reasons:[],head:'',checks:[],graphify:[],reviews:0,threads:0}
           const block=reason=>{ if(!result.reasons.includes(reason))result.reasons.push(reason) }
           let error='Repository, PR-Nummer oder GitHub-Zugang fehlt oder ist ungültig.'
           try {
@@ -808,8 +795,11 @@ services:
             }
             error='Commit-Status ist unvollständig oder nicht abrufbar.'
             const contexts=new Set()
+            let combined
             const statuses=await pages(api,commit+'/status','statuses',undefined,data=>{
               ensure(data.sha===start.head && ['success','failure','pending','error'].includes(data.state))
+              combined??=data.state
+              ensure(combined===data.state)
               const empty=data.total_count===0 && data.state==='pending'
               if(!empty && data.state!=='success')block('Der kombinierte Commit-Status ist nicht erfolgreich.')
             })
@@ -822,12 +812,22 @@ services:
               if(graphify(context))block('Ein Graphify-Commit-Status enthält keinen vollständigen Check-Bericht.')
             }
             error='Graphify-Details oder Annotationen sind unvollständig oder nicht abrufbar.'
-            if(!reports.length)block('Graphify-Check fehlt am aktuellen PR-Kopf.')
+            if(reports.length!==1)block('Genau ein aktueller Graphify-Vollbericht ist erforderlich.')
+            const evidence=[]
             for(const run of reports){
-              const issue=await report(api,base,run)
-              result.graphify.push(issue??'Keine Befunde gemeldet')
-              if(issue)block('Graphify erfordert eine manuelle Prüfung.')
+              const data=await report(api,base,run)
+              evidence.push(data)
+              result.graphify.push(data.message)
+              if(data.kind!=='clean')block('Graphify meldet Befunde oder liefert keinen eindeutigen Vollbericht.')
             }
+            const stableStatus=!statuses.length?combined==='pending':combined===(statuses.some(s=>s.state==='failure')?'failure':'success')
+            if(!stableStatus)block('Kombinierter Commit-Status weicht von den Einzelmeldungen ab.')
+            // A new fix check can replace a full report without a new commit.
+            error='Die neuesten Checks haben sich während der Prüfung geändert.'
+            const latest=await pages(api,commit+'/check-runs?filter=latest','check_runs')
+            const signature=items=>JSON.stringify(items.map(r=>[r.id,r.head_sha,r.name,r.app?.id,r.app?.slug,r.status,r.conclusion,
+              r.truncated,r.output?.title,r.output?.summary,r.output?.text,r.output?.annotations_count,r.output?.truncated]).sort((a,b)=>a[0]-b[0]))
+            ensure(signature(runs)===signature(latest))
             error='PR-Kopf und Reviews konnten nicht erneut geprüft werden.'
             const end=await pull(api,repo,number)
             result.reviews=end.reviews
@@ -840,11 +840,11 @@ services:
             result.complete=end.head===start.head&&Object.keys(start).every(key=>start[key]===end[key])
             result.open=end.state==='OPEN'&&!end.isDraft
             // Never feed review prose or check names into an automatic coding prompt.
-            const hardFinding='Hohe, kritische oder blockierende Meldung'
-            result.correctable=result.complete&&result.open&&!result.reviews&&!result.threads&&reports.length>0&&
-              result.graphify.every(s=>['Keine Befunde gemeldet',hardFinding].includes(s))&&
-              result.checks.every(c=>['success','failure'].includes(c.status))&&
-              (result.checks.some(c=>c.status==='failure')||result.graphify.includes(hardFinding))
+            const graph=evidence.length===1?evidence[0]:null
+            result.correctable=result.complete&&result.open&&!result.reviews&&!result.threads&&stableStatus&&
+              !statuses.some(s=>graphify(s.context))&&result.checks.every(c=>['success','failure'].includes(c.status))&&
+              (graph?.kind==='finding'||(graph?.kind==='clean'&&result.checks.some(c=>c.status==='failure')))
+            if(result.correctable&&graph?.hints)result.hints=graph.hints
             result.blocked=result.reasons.length>0
           } catch {
             block(error)
@@ -1813,7 +1813,8 @@ services:
           prReport={...r,number,repo}
           box.replaceChildren(badge(!r.blocked,'Manuelle Entscheidung offen','Gesperrt'),
             el('p',`PR #$${number} · $${r.reviews} offene Review-Signale · $${r.threads} offene Diskussionen · Stand $${new Date().toLocaleTimeString()}`),
-            ...r.reasons.map(s=>el('p',s)),...r.graphify.map(s=>el('p','Graphify · '+s)),...r.checks.map(c=>el('p',c.name+' · '+c.status)))
+            ...r.reasons.map(s=>el('p',s)),...r.graphify.map(s=>el('p','Graphify · '+s)),
+            ...r.hints.map(h=>el('p',`$${h.category} · $${h.path}:$${h.line}`)),...r.checks.map(c=>el('p',c.name+' · '+c.status)))
           if(r.head){const a=el('a','Geprüften Stand auf GitHub öffnen ↗');a.href=`https://github.com/$${repo}/commit/$${r.head}`;a.target='_blank';a.rel='noreferrer';box.append(a)}
         })
 
@@ -1853,6 +1854,111 @@ services:
         exec node server.mjs
       - dashboard
       - |
+        cat >graphify.mjs <<'HAPPY_FILE'
+        import {source} from './publish.mjs'
+
+        const unknown={kind:'unknown',message:'Graphify-Vollbericht fehlt, ist veraltet oder widersprüchlich'}
+        const clean={kind:'clean',message:'Keine Befunde gemeldet'}
+        const lines=value=>value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean)
+        const location=/`([^`\s:]{1,200}):([1-9]\d{0,6})`/g
+        const header='**Graphify reviewed this change.**'
+        const notice='**This PR changes instructions that AI tools follow.** It changes `AGENTS.md`. AI code review and coding tools read this file and follow what it says, so this change affects how those tools behave. Please review it carefully.'
+        const staticTail='no coupling regressions or blocking issues in the code graph. That is not the same as safe to merge: see what was not checked.'
+        const gate="**Static checks:** no blocking issues in the code graph (no health regressions, tests not run — proofs not run this pass). They do not cover the code review's findings."
+        const reviewLine='**Code review:** the investigation completed'
+
+        // Parse known sections, not sentiment. Accept only the advisory forms we have
+        // observed. New templates remain blocked for review instead of creating jobs.
+        function details(text,head){
+          const rows=lines(text)
+          if(rows.shift()!==header||rows.shift()!=='---')return null
+          const verdict=rows.shift()
+          const n=verdict===reviewLine+' and reported no issues.'?0:
+            Number(/^\*\*Code review:\*\* the investigation completed\. ([1-9]\d?) issues? found\.(?: They are on this review's page in Graphify, and in the Graphify code review comment on this PR once it posts\.)?$$/.exec(verdict)?.[1])
+          if(!Number.isInteger(n))return null
+          for(const expected of ['<details>','<summary>Analysis details — checks, impact, health</summary>',
+            '### Gate & verification','## graphify gate',gate])if(rows.shift()!==expected)return null
+          if(rows[0]==='### Docs that may be stale (advisory)'){
+            rows.shift()
+            if(!rows[0]?.startsWith('- ['))return null
+            while(rows[0]?.startsWith('- [')){
+              const row=rows.shift()
+              if(!/^- \[`[^`]+` .+\]\(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/blob\/[a-f0-9]{40}\/[^\s]+\): references changed symbols `[^`]+`$$/.test(row)||!row.includes('/blob/'+head+'/'))return null
+            }
+          }
+          if(rows.shift()!=='### Coupling & health (estimate)'||rows.shift()!=='## Graphify review')return null
+          if(!/^\*\*Impact\*\* — \d+ functions? depend[s]? on the \d+ functions? this change touches\.$$/.test(rows.shift()))return null
+          const health=rows.shift()
+          if(health==='**Health** — this change adds coupling hotspots:'){
+            if(!rows[0]?.startsWith('- new:'))return null
+            while(rows[0]?.startsWith('- new:'))if(!/^- new: `[^`]+` — \d+ callers?, \d+ callees?$$/.test(rows.shift()))return null
+          }else if(!/^\*\*Health\*\* — grade [A-F]; no new coupling hotspots\.$$/.test(health))return null
+          if(!/^\*\*Verification\*\* — \d+ functions? in the blast radius were not formally verified this run \(proofs are advisory here\)\.$$/.test(rows.shift())||rows.shift()!=='</details>')return null
+          if(!rows.length)return n
+          if(rows.shift()!=='<!-- graphify-fv:start -->'||rows.shift()!=='## Formal verification')return null
+          const basis=/^Compared merge-base `[a-f0-9]{40}` \(where this PR branched from the base branch\) against head `([a-f0-9]{40})`\. Changes on the base branch since then are not attributed to this PR\.$$/.exec(rows.shift())
+          if(basis?.[1]!==head)return null
+          for(const expected of ['**PR-changed functions: none were verified**',
+            '| equivalent (proved) | distinguished | may-equivalent (sampled) | unsupported | error |',
+            '|---|---|---|---|---|','| 0 | 0 | 0 | 0 | 0 |','_No divergences or abstentions to report._'])if(rows.shift()!==expected)return null
+          if(!/^_Formal verification is advisory: `equivalent` is a proof over a bounded sound subset; `may_equivalent` is sampled, not proven; `unsupported` and `error` are honest abstentions\. A vacuous check \(it never exercised the function\) is counted as not verified\. Only functions this PR changed are counted; context functions are listed separately\._$$/.test(rows.shift()))return null
+          return rows.length===1&&rows[0]==='<!-- graphify-fv:end -->'?n:null
+        }
+
+        export function classify(run,output,annotations){
+          const {title,summary,text}=output
+          if(run.app.slug!=='graphify-labs'||run.app.id!==4356270||run.name!=='Graphify'||
+            run.status!=='completed'||run.conclusion!=='success'||![title,summary,text].every(v=>typeof v==='string'&&v.trim()))return unknown
+          if(annotations.length)return {kind:'unknown',message:'Graphify-Annotationen manuell prüfen'}
+          if(/full review queued|fix check|^New commits:/i.test(title))return {kind:'unknown',message:'Graphify-Vollbericht steht noch aus'}
+          const confidence=/^([1-5])\/5 · (Looks safe to merge|Review before merging) · (High|Medium|Low) impact$$/.exec(title)
+          if(!confidence)return unknown
+          const [,score,decision,impact]=confidence
+          if((score==='5')!==(decision==='Looks safe to merge'))return unknown
+          const rows=lines(summary)
+          const advisory=rows.at(-1)==='<!-- graphify-fv:end -->'
+          if(advisory){
+            rows.pop()
+            if(rows.pop()!=='**Formal verification** · No PR-changed functions were verified'||rows.pop()!=='<!-- graphify-fv:start -->')return unknown
+          }
+          if(advisory!==text.includes('<!-- graphify-fv:start -->'))return unknown
+          // Only an inert trailing metadata comment may be discarded. Embedded or
+          // unmatched markup cannot hide a second verdict or supply a positive signal.
+          if(/^<!-- agent_instructions: [^<>]* -->$$/.test(rows.at(-1)))rows.pop()
+          if(rows.some(row=>/<!--|-->|full review queued|fix check|truncated|…/i.test(row)))return unknown
+          const history=/^\*\*Since the last review:\*\* (\d{1,6}) of (\d{1,6}) fixed, (\d{1,6}) open$$/.exec(rows[0])
+          if(history)rows.shift()
+          if(rows[0]===notice)rows.shift()
+          if(rows.shift()!==`**Merge confidence: $${score}/5 · $${decision}** · $${impact} impact`)return unknown
+          const finding=rows.shift(),match=/^([1-9]\d?) (P[012]) bugs?(?: checked against the code)?$$/.exec(finding)
+          const count=finding==='No issues reported'?0:Number(match?.[1])
+          if(!Number.isInteger(count)||(count===0)!==(score==='5'))return unknown
+          if(rows.pop()!=='**Not checked:** tests were not run; no formal proof of the changed code.')return unknown
+          if(!['**No issues found by static checks** — '+staticTail,'**Static checks:** '+staticTail].includes(rows.pop()))return unknown
+          const stamp=/^(?:(\d{1,6}) of (\d{1,6}) earlier findings resolved · )?Review [1-9]\d* · last reviewed `([a-f0-9]{7,40})`$$/.exec(rows.pop())
+          if(!stamp||!run.head_sha.startsWith(stamp[3]))return unknown
+          if(history&&(+history[1]+ +history[3]!==+history[2]||+history[3]!==count))return unknown
+          if(stamp[1]&&(+stamp[1]>+stamp[2]||(!count&&stamp[1]!==stamp[2])))return unknown
+          const n=details(text,run.head_sha)
+          if(!count)return n!==0||rows.length?unknown:clean
+          const category=match[2],label=`$${count} $${category}-$${count===1?'Befund':'Befunde'}`
+          const manual={kind:'unknown',message:`$${label} · manuelle Prüfung`}
+          if(n!==count)return {kind:'unknown',message:`$${label} gemeldet · Detailbericht fehlt oder widerspricht`}
+          if(history&&stamp[1]&&(history[1]!==stamp[1]||history[2]!==stamp[2]))return manual
+          if(rows.length!==count||count>5)return manual
+          const hints=[]
+          for(const row of rows){
+            if(/\b(?:no|none|not|zero|0 (?:bugs?|issues?|findings?)|resolved|fixed|open|review|P[0-3]|blocking|critical|merge confidence|queued|passed|dismissed|false positive)\b/i.test(row))return manual
+            const marks=[...row.matchAll(location)]
+            if(marks.length!==1||!source(marks[0][1]))return manual
+            if(/[`<>]|\S+:\d+|[\u0000-\u001f]/.test(row.replace(marks[0][0],'')))return manual
+            const [,path,line]=marks[0]
+            if(hints.some(h=>h.path===path&&h.line===Number(line)))return manual
+            hints.push({path,line:Number(line),category})
+          }
+          return {kind:'finding',message:`$${label} mit Fundstelle`,hints}
+        }
+        HAPPY_FILE
         cat >discover.mjs <<'HAPPY_FILE'
         // Read-only inventory. The caller owns credentials, deadlines and redirect policy.
         const closingQuery=`query Closing($$owner:String!, $$name:String!, $$number:Int!, $$after:String) {
@@ -2096,7 +2202,7 @@ services:
         const author='Happy Dashboard', email='dashboard@users.noreply.github.com'
 
         // Only source files with simple, unambiguous paths. Never rely on patch headers for policy.
-        function source(path){
+        export function source(path){
           if(path.length>200||!/^(src|lib|app|test|tests)\/(?:[a-zA-Z0-9_][a-zA-Z0-9_-]*\/){0,10}[a-zA-Z0-9_][a-zA-Z0-9_-]*(?:\.(?:test|spec))?\.(?:[cm]?js|jsx|tsx?|py|go|rs|java)$$/.test(path))return false
           return !path.split(/[/.]/).some(part=>/config|manifest|workflow|jenkins|docker|makefile|^(_*ci|cd|build|dist|vendor|node_modules|scripts?|hooks?|agent[s]?|instructions|claude|copilot|cursor|gemini|package|setup|conftest|sitecustomize|usercustomize|gulpfile|gruntfile|procfile|pipeline[s]?|deploy|release|bootstrap|middleware|instrumentation|proxy)$$/i.test(part))
         }
@@ -2246,6 +2352,8 @@ services:
         const ensure=(ok,message='Projektfreigabe oder GitHub-Daten prüfen')=>{if(!ok)throw new QueueError(message)}
         const sha=value=>typeof value==='string'&&/^[a-f0-9]{40}$$/.test(value)
         const fingerprint=i=>createHash('sha256').update(JSON.stringify([i.title,i.body])).digest('hex')
+        const evidence=r=>createHash('sha256').update(JSON.stringify([r.head,r.checks,r.hints])).digest('hex')
+        const current=(r,item)=>r.correctable&&r.head===item.base&&item.evidence===evidence(r)
         const open=j=>['running','waiting','dispatching'].includes(j.state)
         const retryable=new Set(['obsolete'])
 
@@ -2345,7 +2453,7 @@ services:
               if(!relevant(item,fresh)){item.stage=item.pr?'attention':'obsolete';save();return false}
               if(item.pr){
                 const r=await inspect(item.pr,signal);live(signal)
-                if(!r.correctable||r.head!==item.base){item.stage='attention';save();return false}
+                if(!current(r,item)){item.stage='attention';save();return false}
               }
               return true
             }catch{if(!signal.aborted)halt(false,'Prüfung vor Ausführung fehlgeschlagen');return null}
@@ -2381,7 +2489,7 @@ services:
                   live(signal);ensure(state.publish&&writable)
                   const fresh=await snapshot(signal)
                   ensure(relevant(item,fresh))
-                  if(item.pr){const r=await inspect(item.pr,signal);live(signal);ensure(r.correctable&&r.head===item.base)}
+                  if(item.pr){const r=await inspect(item.pr,signal);live(signal);ensure(current(r,item))}
                 }
                 const out=await deliver({...result,repoId,defaultBranch:state.branch,branch:item.branch,pr:item.pr},
                   {allowed:repo,allowedId:repoId,writeToken:writer.token,request,signal,guard})
@@ -2401,8 +2509,11 @@ services:
             if(item.attempt>=2){item.stage='limit';return}
             if(queue.list().jobs.filter(open).length>=10)return
             const issue=data.issues.find(i=>i.number===item.number)
-            const advice=report.checks.some(c=>c.status==='failure')?'Fehlgeschlagene CI-Tests reproduzieren und Ursache beheben.':'Blockierenden Graphify-Befund im geänderten Code prüfen und beheben.'
-            schedule(issue,item.base,item,`Korrektur für PR #$${item.pr}. $${advice} Erneut testen.`)
+            const advice=[]
+            if(report.checks.some(c=>c.status==='failure'))advice.push('Fehlgeschlagene CI-Tests reproduzieren und Ursache beheben.')
+            for(const {category,path,line} of report.hints)advice.push(`Graphify $${category} in $${path}:$${line} prüfen und beheben.`)
+            item.evidence=evidence(report)
+            schedule(issue,item.base,item,`Korrektur für PR #$${item.pr}. $${advice.join(' ')} Erneut testen.`)
           }
           async function poll(){
             if(busy||!matches()||state.status!=='active'||now()<next)return

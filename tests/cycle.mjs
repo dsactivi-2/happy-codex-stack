@@ -60,7 +60,7 @@ function setup(t){
   }
   async function run(job,signal){
     if(!job)return {ready:ctx.ready,project:repo}
-    ctx.runs.push(job.issue)
+    ctx.runs.push(job.issue);(ctx.prompts??=[]).push(job.text)
     const pack=await sourcePack(repo,job.base,'fixture-read',signal,transport)
     const fake=async(file,args,opts)=>{
       if(file==='codex'){
@@ -149,4 +149,34 @@ test('stop cancels a live dispatch and does not trigger a second execution',asyn
   await app.action({...start,op:'stop'});await task
   const state=await ctx.step(app);assert.equal(aborted,true);assert.equal(ctx.posts,0)
   assert.equal(state.jobs[0].state,'cancelled');assert.equal(state.cycle.status,'stopped')
+})
+
+const located=(sha,line=1)=>full(sha,{score:4,count:1,locations:`Fixture narrative \`src/index.js:${line}\`.`})
+test('pass only category, source path and line from Graphify into an isolated tested correction',async t=>{
+  const ctx=setup(t),app=ctx.create();ctx.report=located;ctx.conclusion='success'
+  await app.action(start);await ctx.step(app);await ctx.step(app)
+  const s=await ctx.step(app)
+  assert.equal(s.jobs[1].state,'tested');assert.equal(ctx.prompts.length,2)
+  assert.match(ctx.prompts[1],/Graphify P2 in src\/index\.js:1 prüfen/)
+  assert.doesNotMatch(ctx.prompts[1],/narrative|fixture|agent_instructions|impact|Merge confidence/i)
+  await ctx.step(app);assert.equal(ctx.remote('rev-list','--count','main..'+ctx.pr),'2')
+})
+test('waiting full review and contradictory P2 block even if CI fails',async t=>{
+  const ctx=setup(t),app=ctx.create();await app.action(start);await ctx.step(app);await ctx.step(app)
+  for(const output of [sha=>({...full(sha),title:'Fix check passed: 1 finding fixed · full review queued'}),
+    sha=>full(sha,{score:3,count:2,detailCount:0,locations:'Fixture `src/index.js:1`'})]){
+    ctx.report=output;const s=await ctx.step(app)
+    assert.equal(s.cycle.items[0].stage,'review');assert.equal(s.jobs.length,1);assert.equal(ctx.runs.length,1)
+  }
+})
+test('changed location revokes a waiting correction or prevents a stale push at the same PR head',async t=>{
+  for(const ready of [false,true]){
+    const ctx=setup(t),app=ctx.create();ctx.report=located;ctx.conclusion='success'
+    await app.action(start);await ctx.step(app);await ctx.step(app)
+    ctx.ready=ready;let s=await ctx.step(app);assert.equal(s.jobs[1].state,ready?'tested':'waiting')
+    ctx.ready=true;ctx.report=sha=>located(sha,2);s=await ctx.step(app)
+    if(ready)assert.equal(s.cycle.items[0].stage,'uncertain')
+    else assert.equal(s.jobs[1].state,'revoked')
+    assert.equal(ctx.remote('rev-list','--count','main..'+ctx.pr),'1')
+  }
 })

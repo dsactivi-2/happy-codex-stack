@@ -15,7 +15,7 @@ const many=sample=>Array.from({length:101},(_,i)=>({...sample,id:i+1}))
 async function simulate(overrides={}){
   const cfg={runs:[run],statuses:[status],output:zero,notes:[],opinions:[],threads:[],...overrides}
   const calls=[]
-  let snapshots=0
+  let snapshots=0,scans=0
   async function request(url,options){
     const {origin,pathname,searchParams}=new URL(url)
     calls.push(pathname)
@@ -55,7 +55,9 @@ async function simulate(overrides={}){
     }
     if(pathname===commit+'/check-runs'){
       assert.equal(searchParams.get('filter'),'latest')
-      return reply({check_runs:page(cfg.runs),total_count:cfg.runs.length})
+      if(searchParams.get('page')==='1')scans++
+      const runs=scans>1&&cfg.latest?cfg.latest:cfg.runs
+      return reply({check_runs:page(runs),total_count:runs.length})
     }
     if(pathname===commit+'/status')return reply({statuses:page(cfg.statuses),sha:head,
       total_count:cfg.statuses.length,state:cfg.statuses.length?'success':'pending'})
@@ -76,7 +78,7 @@ test('pin the PR head, read both kinds of checks and fetch full Graphify details
   assert.equal(r.head,head)
   assert.deepEqual(r.checks,[{name:'Graphify',status:'success'},{name:'build',status:'success'}])
   assert.deepEqual(r.graphify,['Keine Befunde gemeldet'])
-  assert.deepEqual(r.calls,['/graphql',commit+'/check-runs',commit+'/status',base+'/check-runs/1','/graphql'])
+  assert.deepEqual(r.calls,['/graphql',commit+'/check-runs',commit+'/status',base+'/check-runs/1',commit+'/check-runs','/graphql'])
   assert.equal((await simulate({statuses:[]})).blocked,false)
 })
 
@@ -94,7 +96,7 @@ test('success cannot hide severe, unclear, truncated or missing details',async()
   for(const field of ['title','summary','text']){
     const r=await simulate({output:{...zero,[field]:'x'.repeat(50000)+'\nCRITICAL: '+token}})
     assert.equal(r.blocked,true)
-    assert.match(r.graphify[0],/kritisch/)
+    assert.equal(r.correctable,false)
   }
   for(const text of ['High','blockierend','0 findings\n[truncated]','New format','…',token]){
     const r=await simulate({output:{...zero,text}})
@@ -111,7 +113,7 @@ test('read all annotation pages and inspect raw details without disclosing them'
   notes.at(-1).raw_details='HIGH '+token
   const r=await simulate({output:{...zero,annotations_count:101},notes})
   assert.equal(r.blocked,true)
-  assert.match(r.graphify[0],/kritisch/)
+  assert.equal(r.correctable,false)
   assert.equal(r.calls.filter(path=>path.endsWith('/annotations')).length,2)
 })
 
@@ -182,5 +184,35 @@ test('only a consistent and located P2 can yield an allowlisted structured hint'
   for(const path of ['.github/workflows/main.yml','../src/a.ts','src/a.ts\nextra','src/config.js','src/a.ts:123','src/note;.js']){
     const bad=await simulate({output:full(head,{score:4,count:1,locations:'Fixture `'+path+':1`.'})})
     assert.equal(bad.blocked,true);assert.equal(bad.correctable,false)
+  }
+})
+
+test('reject a changed latest check, a changed detail or another app reporting under the same name',async()=>{
+  const interim={...run,id:2,output:{...zero,title:'Fix check passed: 1 finding fixed · full review queued'}}
+  for(const cfg of [{latest:[interim]},{latest:[{...run,output:interim.output}]},
+    {runs:[{...run,output:interim.output}]},{detail:{app:{...app,id:2}}},
+    {runs:[run,{...run,id:2,app:{slug:'other',id:1}}]},
+    {runs:[{...run,id:1,output:zero}],latest:[{...run,id:1,output:{...zero,annotations_count:1}}]}]){
+    const r=await simulate(cfg);assert.equal(r.blocked,true);assert.equal(r.correctable,false)
+  }
+})
+test('cross-check history, latest reviewed commit, advisory and non-actionable P2 reports',async()=>{
+  const advisory=full(head,{advisory:true})
+  for(const output of [{...advisory,text:advisory.text.replace(head,'f'.repeat(40))},
+    {...advisory,text:zero.text},{...advisory,summary:zero.summary},
+    {...zero,summary:zero.summary.replace('Review 5','0 of 1 earlier findings resolved · Review 5')},
+    full(head,{score:4,count:1,locations:'Fixture `src/x.ts:1` and `src/y.ts:2`'}),
+    full(head,{score:3,count:2,locations:'Fixture `src/x.ts:1`\nFixture `src/x.ts:1`'}),
+    full(head,{score:4,count:1,locations:'0 bugs `src/x.ts:1`'}),
+    full(head,{score:4,count:1,locations:'Fixture `src/x.ts:1` or src/y.ts:12'}),
+    full(head,{score:4,count:1,locations:'No findings `src/x.ts:1`'})]){
+    const r=await simulate({output});assert.equal(r.blocked,true);assert.equal(r.correctable,false);assert.deepEqual(r.hints,[])
+  }
+  const previous=full(head,{score:4,count:1,review:4,advisory:true,locations:'Fixture without a location.'})
+  previous.summary=previous.summary.replace('1 P2 bug','1 P2 bug checked against the code')
+    .replace('**No issues found by static checks** —','**Static checks:**')
+  previous.text=previous.text.replace('1 issue found.',"1 issue found. They are on this review's page in Graphify, and in the Graphify code review comment on this PR once it posts.")
+  for(const output of [full(head,{score:3,count:2,detailCount:0}),previous]){
+    const r=await simulate({output});assert.equal(r.blocked,true);assert.equal(r.correctable,false);assert.match(r.graphify[0],/P2/)
   }
 })

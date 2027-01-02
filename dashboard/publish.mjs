@@ -13,7 +13,7 @@ const maxPatch=262144
 const author='Happy Dashboard', email='dashboard@users.noreply.github.com'
 
 // Only source files with simple, unambiguous paths. Never rely on patch headers for policy.
-function source(path){
+export function source(path){
   if(path.length>200||!/^(src|lib|app|test|tests)\/(?:[a-zA-Z0-9_][a-zA-Z0-9_-]*\/){0,10}[a-zA-Z0-9_][a-zA-Z0-9_-]*(?:\.(?:test|spec))?\.(?:[cm]?js|jsx|tsx?|py|go|rs|java)$/.test(path))return false
   return !path.split(/[/.]/).some(part=>/config|manifest|workflow|jenkins|docker|makefile|^(_*ci|cd|build|dist|vendor|node_modules|scripts?|hooks?|agent[s]?|instructions|claude|copilot|cursor|gemini|package|setup|conftest|sitecustomize|usercustomize|gulpfile|gruntfile|procfile|pipeline[s]?|deploy|release|bootstrap|middleware|instrumentation|proxy)$/i.test(part))
 }

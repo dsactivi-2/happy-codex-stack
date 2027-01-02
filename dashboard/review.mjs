@@ -1,3 +1,4 @@
+import {classify} from './graphify.mjs'
 // All URLs are constructed locally. Even GitHub-supplied pagination and report
 // links must never receive the bearer token.
 const query = `query Review($owner:String!, $name:String!, $number:Int!,
@@ -103,19 +104,13 @@ async function pages(api,path,field,total,validate){
   }
 }
 
-// Accept only complete, explicit zero reports. Unknown prose must never turn
-// green because a keyword scanner failed to recognize a new report format.
-const clearLine=/^(?:graphify[\s:–-]+)?(?:(?:no|0) (?:findings?|issues?|vulnerabilities|problems?|befunde)(?: found| detected)?|(?:findings?|issues?|befunde)\s*:\s*0|keine befunde)[.!]?$/i
-const heading=/^graphify(?: (?:report|analysis|scan|review|check))?[.:]?$/i
-const severe=/(?:\b(?:critical|high|block(?:er|ing|ed)?|kritisch\w*|hoch|blockier\w*|p[01]|sev[- ]?[01])\b)/iu
-
 async function report(api,base,run){
   const path=`${base}/check-runs/${run.id}`
   const detail=await api(path)
   for(const key of ['id','name','head_sha','status','conclusion'])ensure(detail[key]===run[key])
   const output=detail.output
-  ensure(detail.app?.slug===run.app.slug && count(output.annotations_count))
-  ensure(!detail.truncated && !output.truncated && !run.output?.truncated)
+  ensure(detail.app?.slug===run.app.slug && detail.app?.id===run.app.id && count(output.annotations_count))
+  ensure(!run.truncated && !detail.truncated && !output.truncated && !run.output?.truncated)
   const fields=['title','summary','text'].map(key=>output[key])
   ensure(fields.every(value=>value===null || typeof value==='string'))
   // A contradictory list response is also evidence of an unstable report.
@@ -124,24 +119,16 @@ async function report(api,base,run){
   }
   const annotations=output.annotations_count
     ?await pages(api,path+'/annotations',null,output.annotations_count):[]
-  let serious=false
   for(const note of annotations){
     ensure(['notice','warning','failure'].includes(note.annotation_level) && label(note.message))
     const text=[note.title,note.message,note.raw_details]
     ensure(text.every(value=>value==null || typeof value==='string'))
-    if(note.annotation_level==='failure' || text.some(s=>severe.test(s)))serious=true
   }
-  const lines=fields.filter(Boolean).flatMap(s=>s.normalize('NFKC').split(/\r?\n/))
-    .map(s=>s.trim()).filter(Boolean)
-  if(serious || severe.test(run.name) || lines.some(line=>severe.test(line)))return 'Hohe, kritische oder blockierende Meldung'
-  if(annotations.length)return `${annotations.length} Annotation(en) zur Prüfung`
-  const explicit=fields.slice(1).some(value=>value?.split(/\r?\n/).some(line=>clearLine.test(line.trim())))
-  if(explicit && lines.every(line=>clearLine.test(line) || heading.test(line)))return null
-  return 'Befund fehlt, ist unklar oder enthält weitere Hinweise'
+  return classify(run,output,annotations)
 }
 
 export async function review(input,options){
-  const result={blocked:true,reasons:[],head:'',checks:[],graphify:[],reviews:0,threads:0}
+  const result={blocked:true,correctable:false,hints:[],reasons:[],head:'',checks:[],graphify:[],reviews:0,threads:0}
   const block=reason=>{ if(!result.reasons.includes(reason))result.reasons.push(reason) }
   let error='Repository, PR-Nummer oder GitHub-Zugang fehlt oder ist ungültig.'
   try {
@@ -183,8 +170,11 @@ export async function review(input,options){
     }
     error='Commit-Status ist unvollständig oder nicht abrufbar.'
     const contexts=new Set()
+    let combined
     const statuses=await pages(api,commit+'/status','statuses',undefined,data=>{
       ensure(data.sha===start.head && ['success','failure','pending','error'].includes(data.state))
+      combined??=data.state
+      ensure(combined===data.state)
       const empty=data.total_count===0 && data.state==='pending'
       if(!empty && data.state!=='success')block('Der kombinierte Commit-Status ist nicht erfolgreich.')
     })
@@ -197,12 +187,22 @@ export async function review(input,options){
       if(graphify(context))block('Ein Graphify-Commit-Status enthält keinen vollständigen Check-Bericht.')
     }
     error='Graphify-Details oder Annotationen sind unvollständig oder nicht abrufbar.'
-    if(!reports.length)block('Graphify-Check fehlt am aktuellen PR-Kopf.')
+    if(reports.length!==1)block('Genau ein aktueller Graphify-Vollbericht ist erforderlich.')
+    const evidence=[]
     for(const run of reports){
-      const issue=await report(api,base,run)
-      result.graphify.push(issue??'Keine Befunde gemeldet')
-      if(issue)block('Graphify erfordert eine manuelle Prüfung.')
+      const data=await report(api,base,run)
+      evidence.push(data)
+      result.graphify.push(data.message)
+      if(data.kind!=='clean')block('Graphify meldet Befunde oder liefert keinen eindeutigen Vollbericht.')
     }
+    const stableStatus=!statuses.length?combined==='pending':combined===(statuses.some(s=>s.state==='failure')?'failure':'success')
+    if(!stableStatus)block('Kombinierter Commit-Status weicht von den Einzelmeldungen ab.')
+    // A new fix check can replace a full report without a new commit.
+    error='Die neuesten Checks haben sich während der Prüfung geändert.'
+    const latest=await pages(api,commit+'/check-runs?filter=latest','check_runs')
+    const signature=items=>JSON.stringify(items.map(r=>[r.id,r.head_sha,r.name,r.app?.id,r.app?.slug,r.status,r.conclusion,
+      r.truncated,r.output?.title,r.output?.summary,r.output?.text,r.output?.annotations_count,r.output?.truncated]).sort((a,b)=>a[0]-b[0]))
+    ensure(signature(runs)===signature(latest))
     error='PR-Kopf und Reviews konnten nicht erneut geprüft werden.'
     const end=await pull(api,repo,number)
     result.reviews=end.reviews
@@ -215,11 +215,11 @@ export async function review(input,options){
     result.complete=end.head===start.head&&Object.keys(start).every(key=>start[key]===end[key])
     result.open=end.state==='OPEN'&&!end.isDraft
     // Never feed review prose or check names into an automatic coding prompt.
-    const hardFinding='Hohe, kritische oder blockierende Meldung'
-    result.correctable=result.complete&&result.open&&!result.reviews&&!result.threads&&reports.length>0&&
-      result.graphify.every(s=>['Keine Befunde gemeldet',hardFinding].includes(s))&&
-      result.checks.every(c=>['success','failure'].includes(c.status))&&
-      (result.checks.some(c=>c.status==='failure')||result.graphify.includes(hardFinding))
+    const graph=evidence.length===1?evidence[0]:null
+    result.correctable=result.complete&&result.open&&!result.reviews&&!result.threads&&stableStatus&&
+      !statuses.some(s=>graphify(s.context))&&result.checks.every(c=>['success','failure'].includes(c.status))&&
+      (graph?.kind==='finding'||(graph?.kind==='clean'&&result.checks.some(c=>c.status==='failure')))
+    if(result.correctable&&graph?.hints)result.hints=graph.hints
     result.blocked=result.reasons.length>0
   } catch {
     block(error)

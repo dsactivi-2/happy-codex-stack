@@ -105,7 +105,7 @@ services:
       - |
 '''+block('cd /tmp\nsh -ec "$1"\n'+''.join(writefile(f,'dashboard/'+f) for f in ['operations.mjs','queue.mjs','review.mjs','health.mjs','runners.mjs','desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
     # Keep both shell arguments below Linux's per-argument limit.
-    yaml+="      - dashboard\n      - |\n"+block(''.join(writefile(f,'dashboard/'+f) for f in ['discover.mjs','publish.mjs','cycle.mjs','source.mjs']),8)
+    yaml+="      - dashboard\n      - |\n"+block(''.join(writefile(f,'dashboard/'+f) for f in ['graphify.mjs','discover.mjs','publish.mjs','cycle.mjs','source.mjs']),8)
     relay=read('scripts/relay.yaml')
     if prebuilt:
         relay='''  happy:

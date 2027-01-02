@@ -7,6 +7,8 @@ import {publish} from './publish.mjs'
 const ensure=(ok,message='Projektfreigabe oder GitHub-Daten prüfen')=>{if(!ok)throw new QueueError(message)}
 const sha=value=>typeof value==='string'&&/^[a-f0-9]{40}$/.test(value)
 const fingerprint=i=>createHash('sha256').update(JSON.stringify([i.title,i.body])).digest('hex')
+const evidence=r=>createHash('sha256').update(JSON.stringify([r.head,r.checks,r.hints])).digest('hex')
+const current=(r,item)=>r.correctable&&r.head===item.base&&item.evidence===evidence(r)
 const open=j=>['running','waiting','dispatching'].includes(j.state)
 const retryable=new Set(['obsolete'])
 
@@ -106,7 +108,7 @@ export function projectCycle({root,repo,repoId,queue,github,graphql,inspect,writ
       if(!relevant(item,fresh)){item.stage=item.pr?'attention':'obsolete';save();return false}
       if(item.pr){
         const r=await inspect(item.pr,signal);live(signal)
-        if(!r.correctable||r.head!==item.base){item.stage='attention';save();return false}
+        if(!current(r,item)){item.stage='attention';save();return false}
       }
       return true
     }catch{if(!signal.aborted)halt(false,'Prüfung vor Ausführung fehlgeschlagen');return null}
@@ -142,7 +144,7 @@ export function projectCycle({root,repo,repoId,queue,github,graphql,inspect,writ
           live(signal);ensure(state.publish&&writable)
           const fresh=await snapshot(signal)
           ensure(relevant(item,fresh))
-          if(item.pr){const r=await inspect(item.pr,signal);live(signal);ensure(r.correctable&&r.head===item.base)}
+          if(item.pr){const r=await inspect(item.pr,signal);live(signal);ensure(current(r,item))}
         }
         const out=await deliver({...result,repoId,defaultBranch:state.branch,branch:item.branch,pr:item.pr},
           {allowed:repo,allowedId:repoId,writeToken:writer.token,request,signal,guard})
@@ -162,8 +164,11 @@ export function projectCycle({root,repo,repoId,queue,github,graphql,inspect,writ
     if(item.attempt>=2){item.stage='limit';return}
     if(queue.list().jobs.filter(open).length>=10)return
     const issue=data.issues.find(i=>i.number===item.number)
-    const advice=report.checks.some(c=>c.status==='failure')?'Fehlgeschlagene CI-Tests reproduzieren und Ursache beheben.':'Blockierenden Graphify-Befund im geänderten Code prüfen und beheben.'
-    schedule(issue,item.base,item,`Korrektur für PR #${item.pr}. ${advice} Erneut testen.`)
+    const advice=[]
+    if(report.checks.some(c=>c.status==='failure'))advice.push('Fehlgeschlagene CI-Tests reproduzieren und Ursache beheben.')
+    for(const {category,path,line} of report.hints)advice.push(`Graphify ${category} in ${path}:${line} prüfen und beheben.`)
+    item.evidence=evidence(report)
+    schedule(issue,item.base,item,`Korrektur für PR #${item.pr}. ${advice.join(' ')} Erneut testen.`)
   }
   async function poll(){
     if(busy||!matches()||state.status!=='active'||now()<next)return

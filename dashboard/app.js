@@ -451,7 +451,8 @@ submit('inspectPr',async()=>{
   prReport={...r,number,repo}
   box.replaceChildren(badge(!r.blocked,'Manuelle Entscheidung offen','Gesperrt'),
     el('p',`PR #${number} · ${r.reviews} offene Review-Signale · ${r.threads} offene Diskussionen · Stand ${new Date().toLocaleTimeString()}`),
-    ...r.reasons.map(s=>el('p',s)),...r.graphify.map(s=>el('p','Graphify · '+s)),...r.checks.map(c=>el('p',c.name+' · '+c.status)))
+    ...r.reasons.map(s=>el('p',s)),...r.graphify.map(s=>el('p','Graphify · '+s)),
+    ...r.hints.map(h=>el('p',`${h.category} · ${h.path}:${h.line}`)),...r.checks.map(c=>el('p',c.name+' · '+c.status)))
   if(r.head){const a=el('a','Geprüften Stand auf GitHub öffnen ↗');a.href=`https://github.com/${repo}/commit/${r.head}`;a.target='_blank';a.rel='noreferrer';box.append(a)}
 })
 

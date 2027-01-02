@@ -22,6 +22,7 @@ Das Token braucht Lesezugriff auf das freigegebene Repository für **Pull reques
 | `head` | Geprüfte Commit-ID oder leer, falls der erste Abruf scheitert. |
 | `checks` | Namen und Status der neuesten Check-Runs und der aktuellen Commit-Statuskontexte. Namen aus GitHub in der Oberfläche ausschließlich als Text anzeigen. |
 | `graphify` | Lokale Kurzbefunde pro ausgewertetem Graphify-Lauf. Die vollständigen Originalmeldungen bleiben in GitHub. |
+| `correctable`, `hints` | Ob der ausdrücklich gestartete Projektlauf automatisch nachbessern darf. Strukturierte Hinweise enthalten ausschließlich Kategorie, relativen Quellpfad und Zeilennummer. |
 | `reviews` | Anzahl offener Signale aus Review-Anforderungen, sichtbaren ausstehenden Reviews und aktuellen Änderungswünschen. Eine noch offene GitHub-Entscheidung zählt mindestens als ein Signal. Eine Person kann mehrere Signale auslösen. |
 | `threads` | Anzahl aller ungelösten Review-Diskussionen, einschließlich Diskussionen zu inzwischen geänderten Zeilen. |
 
@@ -31,12 +32,27 @@ Der PR muss offen und zur Prüfung bereit sein. Zu Beginn und am Ende werden PR-
 
 Die neuesten Checks und der kombinierte Commit-Status werden für genau diesen Commit abgerufen. Nur `success` gilt als erfolgreich. Auch übersprungene oder neutrale Checks sperren. Bei null Statuskontexten ist GitHubs kombinierter Zustand `pending` erwartbar. In diesem Fall entscheiden die Check-Runs. Ein einzelner Commit-Status mit dem Namen Graphify reicht für die Berichtsauswertung nicht aus.
 
-Die Prüfung erkennt Graphify am Check-Namen oder am App-Slug. Das allein belegt die Herkunft des Berichts nicht. Vor einer Freigabe in GitHub auch die ausführende App und die vorgeschriebenen Checks kontrollieren. Für jeden erkannten Lauf liest die Funktion den Detaildatensatz, Titel, Zusammenfassung, vollständigen Text und alle gemeldeten Annotationen einschließlich `raw_details`. Auch ein erfolgreicher Lauf mit hohen, kritischen oder blockierenden Hinweisen sperrt. Jede Annotation erfordert eine manuelle Prüfung.
+### Graphify am geprüften PR-Kopf
 
-Ohne verbindliches Berichtsformat akzeptiert die Funktion nur eindeutige Nullbefunde in Zusammenfassung oder Text, etwa `No findings.`, `Findings: 0` oder `Keine Befunde`. Weitere Zeilen dürfen nur solche Nullbefunde oder schlichte Graphify-Überschriften enthalten. Freitext, unbekannte Formate, erkennbare Kürzungen, fehlende Daten und reine Verweise auf externe Berichte sperren vorsorglich. Das kann auch harmlose Meldungen betreffen. Extern gespeicherte Inhalte und von GitHub nicht gemeldete Daten kann die Prüfung nicht beurteilen.
+Genau ein aktueller Check **Graphify** der GitHub-App `graphify-labs` mit der in `dashboard/graphify.mjs` hinterlegten öffentlichen App-ID ist nötig. Liste und Detailabruf müssen zu demselben Check, derselben App und dem vollständigen PR-Kopf gehören. Die Funktion liest Titel, Zusammenfassung, Detailtext und sämtliche gemeldeten Annotationen. Sie vergleicht den in `last reviewed` genannten Commit-Präfix mit dem Kopf. Ein im Abschnitt zur formalen Verifikation genannter Kopf muss vollständig übereinstimmen. Vor dem letzten PR-Abruf werden die neuesten Checks erneut verglichen. Damit sperrt auch ein neuer Zwischenstand am selben Commit. Ein sauberer Bericht für den vorigen Commit gilt nur dort.
+
+| Bericht | Ergebnis |
+| --- | --- |
+| Vollbericht mit `5/5`, `No issues reported`, Review-Nummer, passendem Kopf sowie bestätigendem Detailtext | Die Graphify-Prüfung ist bestanden. Bei vorhandener Historie müssen null Befunde offen sein. Alle übrigen Prüfungen gelten weiter. |
+| `High impact`, der bekannte Hinweis auf eine Änderung an `AGENTS.md`, der statische Hinweis auf fehlende Tests oder der bekannte HTML-Metadatenblock | Diese Abschnitte enthalten keine eigenständige Fehlerstufe oder Freigabe. Der dokumentierte Hinweis auf fehlende Testausführung ersetzt keinen Testlauf. |
+| P2-Befund bei `success` | Sperre. Bei abweichender Anzahl im Detailtext oder fehlender Fundstelle ist eine manuelle Prüfung nötig. |
+| `Fix check passed`, `full review queued`, fremde App, unbekanntes Format, Annotation, gekürzte oder widersprüchliche Daten | Sperre ohne automatische Korrektur, auch bei gleichzeitig fehlgeschlagener CI. Den aktuellen Vollbericht abwarten oder manuell prüfen. |
+
+`dashboard/graphify.mjs` kennt die geprüften englischen Berichtsvorlagen. Änderungen an Vorlage oder App-Identität können die Prüfung vorsorglich sperren. Vor einer Anpassung Herkunft und Vollbericht direkt in GitHub prüfen und anonymisierte Tests ergänzen. Der Server folgt keinen eingebetteten Links. Extern gespeicherte Inhalte und von GitHub nicht gemeldete Daten kann die Prüfung nicht beurteilen.
+
+### Korrektur im gestarteten Projektlauf
+
+Eine automatische Nachbesserung setzt einen vollständig geprüften, offenen eigenen PR ohne ausstehende Reviews, Threads oder unklare Ergebnisse voraus. Bei eindeutig fehlgeschlagener CI und sauberem Graphify-Bericht erhält der Worker einen lokalen Prüfauftrag. Für konkrete Graphify-Befunde müssen Kategorie (`P0`, `P1`, `P2`), Anzahl und Detailtext zusammenpassen. Für jeden der höchstens fünf Befunde muss eine eigene, eindeutige Fundstelle wie `src/index.js:42` in Markdown-Codeformat vorliegen. Die Pfadregeln entsprechen der [Patch-Übernahme](publish.md). Der Worker erhält aus dem Bericht ausschließlich diese strukturierten Angaben. Check-Namen, Kommentare, Metadaten und Berichtstext werden nicht an ihn weitergereicht. Die tatsächliche Ursache muss er im Quelltext prüfen. Die Fundstelle allein beweist keinen Fehler.
+
+Der Projektlauf vergleicht den Kopf, die Check-Namen und Zustände sowie die strukturierten Hinweise erneut vor Ausführung und Übergabe. Eine geänderte Fundstelle stoppt auch am selben Kopf die automatische Weiterverarbeitung. Nach zwei getesteten Korrekturen endet die Automatik. Schreibfreigabe und [Betriebsregeln](operations.md#alle-geeigneten-offenen-issues) gelten unverändert. Die Entscheidung über den Merge bleibt beim Menschen.
 
 Die Funktion prüft Seitenzahlen anhand der gemeldeten Gesamtmengen und verarbeitet GraphQL-Cursor unabhängig. Fehler, unvollständige Seiten, mehr als 80 Anfragen oder ein überschrittenes gemeinsames Zeitbudget von 25 Sekunden sperren. GitHub liefert keine atomare Momentaufnahme über mehrere Endpunkte. Prüfungen können sich auch bei gleichem PR-Kopf nachträglich ändern.
 
 ## Offline testen
 
-Im Repository mit Node.js 24 `node tests/review.mjs` ausführen. Die Tests ersetzen `request` durch lokale simulierte Antworten. Sie benötigen weder Netzwerk noch Zugangsdaten oder zusätzliche Pakete.
+Im Repository mit Node.js 24 `node --test tests/review.mjs tests/cycle.mjs` ausführen. Die Tests verwenden anonymisierte Berichtsformate, lokale Git-Testrepositorys, simulierte GitHub-Antworten und einen simulierten Codex-Aufruf. Sie benötigen weder Netzwerk noch Zugangsdaten oder zusätzliche Pakete.

@@ -1,0 +1,10 @@
+[Unit]
+Description=Tägliche Happy-Sicherung im Wartungsfenster
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

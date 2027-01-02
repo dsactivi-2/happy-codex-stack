@@ -203,6 +203,25 @@ x-agent: &agent
       }
       function valid(x){if(!x)throw Error('Ungültige Eingabe')}
       async function action(b){
+        if(b.action==='runners'||b.action==='connections'){
+          valid(role==='hub')
+          // Do not consult the workspace, catalog, login file or message APIs here.
+          const [list,pair]=await Promise.all([
+            call('runners').catch(()=>null),
+            b.action==='connections'?call('integrations/happy').catch(()=>null):null
+          ])
+          const result={}
+          for(const id of runnerIds){
+            const matches=Array.isArray(list?.runners)?list.runners.filter(r=>r?.id===id):[]
+            const state=matches.length===1?matches[0].status:null
+            result[id]=state==='connected'?true:state==='disconnected'?false:null
+          }
+          if(b.action==='connections'){
+            const state=pair?.integration?.status
+            result.paired=state==='connected'?true:['disconnected','unpaired','pending','disabled','stopped'].includes(state)?false:null
+          }
+          return result
+        }
         if(b.action==='plugins')return plugins(call,b)
         if(b.action==='state'){
           const [{integration},{workspaces},{runners},modes]=await Promise.all([call('integrations/happy'),call('workspaces'),call('runners'),catalog()])
@@ -219,6 +238,7 @@ x-agent: &agent
         }
         if(b.action==='project'){
           valid(!b.runner||(role==='hub'&&runnerIds.includes(b.runner)))
+          if(b.runner)valid((await action({action:'runners'}))[b.runner]===true)
           const place=b.runner?{runnerId:b.runner}:{}
           if(b.repo){
             valid(typeof b.repo==='string'&&/^[\w-]{1,39}\/[\w.-]{1,100}$$/.test(b.repo)&&!b.repo.includes('..')&&!b.repo.endsWith('/.'))
@@ -388,6 +408,9 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
     mem_limit: 256m
     environment:
       STATE_DIR: /home/node
@@ -406,6 +429,51 @@ services:
     command:
       - |
         cd /tmp
+        cat >health.mjs <<'HAPPY_FILE'
+        import fs from 'node:fs'
+        import os from 'node:os'
+
+        export function resources(root,now=Date.now()){
+          try{
+            const ram=Number(/^MemAvailable:\s+(\d+)/m.exec(fs.readFileSync('/proc/meminfo','utf8'))[1])/1024
+            const disk=fs.statfsSync(root)
+            return {at:now,cpus:os.availableParallelism(),load:os.loadavg()[0],ram:Math.floor(ram),
+              disk:Math.floor(disk.bavail*disk.bsize/1048576)}
+          }catch{return null}
+        }
+        export function pressure(r,now=Date.now()){
+          if(!r||![r.at,r.cpus,r.load,r.ram,r.disk].every(n=>Number.isFinite(n)&&n>=0)||
+            !r.cpus||r.at>now||now-r.at>20000)return 'unknown'
+          if(r.disk<5120)return 'disk'
+          if(r.ram<3072)return 'ram'
+          if(r.load>=r.cpus*0.75)return 'cpu'
+          return 'ready'
+        }
+        export async function connection(bridge){
+          const value=await bridge('hub',{action:'connections'}).catch(()=>null)
+          const flag=v=>typeof v==='boolean'?v:null
+          return {build:flag(value?.build),test:flag(value?.test),paired:flag(value?.paired)}
+        }
+        HAPPY_FILE
+        cat >runners.mjs <<'HAPPY_FILE'
+        import http from 'node:http'
+        // Suitable for monitoring. Do not print the daemon response, even on errors.
+        const unknown=()=>{console.log(JSON.stringify({build:null,test:null}));process.exitCode=2}
+        const req=http.request({socketPath:(process.env.SOCKET_ROOT||'/links')+'/hub/api.sock',method:'POST',signal:AbortSignal.timeout(16000)},res=>{
+          let raw=''
+          res.on('data',chunk=>{raw+=chunk;if(raw.length>256)req.destroy(Error())})
+          res.on('error',()=>{})
+          res.on('end',()=>{
+            try{
+              const {build,test}=JSON.parse(raw)
+              if(res.statusCode!==200||![build,test].every(v=>typeof v==='boolean'))return unknown()
+              console.log(JSON.stringify({build,test}))
+              process.exitCode=build&&test?0:1
+            }catch{unknown()}
+          })
+        })
+        req.on('error',unknown).end(JSON.stringify({action:'runners'}))
+        HAPPY_FILE
         cat >desktop-link.mjs <<'HAPPY_FILE'
         // Invoked only via docker compose exec -T. SSH carries newline-delimited JSON.
         import http from 'node:http'
@@ -1348,6 +1416,7 @@ dc() { docker compose -p happy-codex -f compose.yaml "$@"; }
 case ${1:-status} in
  desktop) dc exec -T dashboard node /tmp/desktop-link.mjs;;
  status) dc ps;;
+ runners) dc exec -T dashboard node /tmp/runners.mjs;;
  key) dc exec -T dashboard cat /home/node/admin.key; echo;;
  runner-shell) case ${2:-} in build|test) dc exec -u node -w /workspace "runner-$2" bash;; *) exit 1;; esac;;
  logs) dc logs --tail 60 "${2:-caddy}";;
@@ -1361,25 +1430,14 @@ case ${1:-status} in
    pair) dc exec -u node "$service" manage pair;;
    shell) dc exec -u node -w /workspace "$service" bash;;
   esac;;
- *) echo 'status | key | runner-shell build/test | logs DIENST | login N | pair N | shell N'; exit 1;;
+ *) echo 'status | runners | key | runner-shell build/test | logs DIENST | login N | pair N | shell N'; exit 1;;
 esac
 CONTROL
 chmod 700 happy
 docker compose -p happy-codex up -d --wait --wait-timeout 1500 || { ./happy status; fail 'Start prüfen mit sudo /opt/happy-codex/happy logs happy'; }
 connected=0
 for _ in {1..24}; do
- if docker compose -p happy-codex exec -T dashboard node -e '
-  const http=require("node:http")
-  const req=http.request({socketPath:"/links/hub/api.sock",method:"POST"},res=>{
-    let raw=""
-    res.on("data",c=>raw+=c)
-    res.on("end",()=>{
-      const runners=JSON.parse(raw).runners||[]
-      process.exit(["build","test"].every(id=>runners.some(r=>r.id===id&&r.status==="connected"))?0:1)
-    })
-  })
-  req.setTimeout(15000,()=>req.destroy()).on("error",()=>process.exit(1)).end(JSON.stringify({action:"state"}))
- '; then connected=1; break; fi
+ if ./happy runners; then connected=1; break; fi
  sleep 3
 done
 ((connected)) || fail 'Runner-Verbindung prüfen mit sudo /opt/happy-codex/happy logs hub'

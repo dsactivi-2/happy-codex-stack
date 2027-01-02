@@ -26,7 +26,7 @@ if(role==='runner'){
     // Separate private mount per runner. Only forward the runner upgrade route.
     let config='[settings]\nhappy_integration = true\n[runners]\ndefault = "local"\n'
     for(const id of runnerIds){
-      const path='/join-'+id
+      const path=(process.env.BRIDGE_ONLY?bridge+'/join-':'/join-')+id
       if(!fs.existsSync(path+'/token')){
         fs.writeFileSync(path+'/tmp',randomBytes(32).toString('base64url'),{mode:0o600})
         fs.renameSync(path+'/tmp',path+'/token')
@@ -98,6 +98,25 @@ async function catalog(){
 }
 function valid(x){if(!x)throw Error('Ungültige Eingabe')}
 async function action(b){
+  if(b.action==='runners'||b.action==='connections'){
+    valid(role==='hub')
+    // Do not consult the workspace, catalog, login file or message APIs here.
+    const [list,pair]=await Promise.all([
+      call('runners').catch(()=>null),
+      b.action==='connections'?call('integrations/happy').catch(()=>null):null
+    ])
+    const result={}
+    for(const id of runnerIds){
+      const matches=Array.isArray(list?.runners)?list.runners.filter(r=>r?.id===id):[]
+      const state=matches.length===1?matches[0].status:null
+      result[id]=state==='connected'?true:state==='disconnected'?false:null
+    }
+    if(b.action==='connections'){
+      const state=pair?.integration?.status
+      result.paired=state==='connected'?true:['disconnected','unpaired','pending','disabled','stopped'].includes(state)?false:null
+    }
+    return result
+  }
   if(b.action==='plugins')return plugins(call,b)
   if(b.action==='state'){
     const [{integration},{workspaces},{runners},modes]=await Promise.all([call('integrations/happy'),call('workspaces'),call('runners'),catalog()])
@@ -114,6 +133,7 @@ async function action(b){
   }
   if(b.action==='project'){
     valid(!b.runner||(role==='hub'&&runnerIds.includes(b.runner)))
+    if(b.runner)valid((await action({action:'runners'}))[b.runner]===true)
     const place=b.runner?{runnerId:b.runner}:{}
     if(b.repo){
       valid(typeof b.repo==='string'&&/^[\w-]{1,39}\/[\w.-]{1,100}$/.test(b.repo)&&!b.repo.includes('..')&&!b.repo.endsWith('/.'))

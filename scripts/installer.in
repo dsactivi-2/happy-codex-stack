@@ -78,6 +78,7 @@ dc() { docker compose -p happy-codex -f compose.yaml "$@"; }
 case ${1:-status} in
  desktop) dc exec -T dashboard node /tmp/desktop-link.mjs;;
  status) dc ps;;
+ runners) dc exec -T dashboard node /tmp/runners.mjs;;
  key) dc exec -T dashboard cat /home/node/admin.key; echo;;
  runner-shell) case ${2:-} in build|test) dc exec -u node -w /workspace "runner-$2" bash;; *) exit 1;; esac;;
  logs) dc logs --tail 60 "${2:-caddy}";;
@@ -91,25 +92,14 @@ case ${1:-status} in
    pair) dc exec -u node "$service" manage pair;;
    shell) dc exec -u node -w /workspace "$service" bash;;
   esac;;
- *) echo 'status | key | runner-shell build/test | logs DIENST | login N | pair N | shell N'; exit 1;;
+ *) echo 'status | runners | key | runner-shell build/test | logs DIENST | login N | pair N | shell N'; exit 1;;
 esac
 CONTROL
 chmod 700 happy
 docker compose -p happy-codex up -d --wait --wait-timeout 1500 || { ./happy status; fail 'Start prüfen mit sudo /opt/happy-codex/happy logs happy'; }
 connected=0
 for _ in {1..24}; do
- if docker compose -p happy-codex exec -T dashboard node -e '
-  const http=require("node:http")
-  const req=http.request({socketPath:"/links/hub/api.sock",method:"POST"},res=>{
-    let raw=""
-    res.on("data",c=>raw+=c)
-    res.on("end",()=>{
-      const runners=JSON.parse(raw).runners||[]
-      process.exit(["build","test"].every(id=>runners.some(r=>r.id===id&&r.status==="connected"))?0:1)
-    })
-  })
-  req.setTimeout(15000,()=>req.destroy()).on("error",()=>process.exit(1)).end(JSON.stringify({action:"state"}))
- '; then connected=1; break; fi
+ if ./happy runners; then connected=1; break; fi
  sleep 3
 done
 ((connected)) || fail 'Runner-Verbindung prüfen mit sudo /opt/happy-codex/happy logs hub'

@@ -83,6 +83,9 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}
     mem_limit: 256m
     environment:
       STATE_DIR: /home/node
@@ -100,7 +103,7 @@ services:
     entrypoint: ["/bin/sh","-ec"]
     command:
       - |
-'''+block('cd /tmp\n'+''.join(writefile(f,'dashboard/'+f) for f in ['desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
+'''+block('cd /tmp\n'+''.join(writefile(f,'dashboard/'+f) for f in ['health.mjs','runners.mjs','desktop-link.mjs','boat.mjs','server.mjs','index.html','style.css','app.js'])+'exec node server.mjs',8)
     relay=read('scripts/relay.yaml')
     if prebuilt:
         relay='''  happy:
